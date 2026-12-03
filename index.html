@@ -4,8 +4,16 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>JUT & Chaibasa PYQ Portal</title>
+  <meta name="referrer" content="strict-origin-when-cross-origin">
+  <meta http-equiv="X-Frame-Options" content="SAMEORIGIN">
+  <meta http-equiv="X-Content-Type-Options" content="nosniff">
+  <meta http-equiv="Content-Security-Policy"
+    content="default-src 'self'; script-src 'self' https://cdnjs.cloudflare.com https://www.gstatic.com https://*.firebaseio.com https://*.firebasedatabase.app 'unsafe-inline'; worker-src 'self' blob: https://cdnjs.cloudflare.com; style-src 'self' https://fonts.googleapis.com 'unsafe-inline'; font-src https://fonts.gstatic.com; img-src 'self' data: https: blob:; connect-src 'self' data: blob: https: wss://*.firebaseio.com wss://*.firebasedatabase.app; frame-src https:; object-src 'none'; base-uri 'self'; form-action 'self';">
+  <title>JUT &amp; Chaibasa PYQ Portal</title>
 
+  <!-- Preconnect to CDNs & Firebase RTDB for faster PDF & data loading -->
+  <link rel="preconnect" href="https://cdnjs.cloudflare.com" crossorigin>
+  <link rel="preconnect" href="https://collegepyq-120f7-default-rtdb.asia-southeast1.firebasedatabase.app" crossorigin>
   <!-- Google Fonts: Inter & Plus Jakarta Sans -->
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -33,7 +41,7 @@
     </div>
     <div class="socials" role="navigation" aria-label="Social and admin links">
       <a class="social instagram" href="https://www.instagram.com/arvindmode?igsh=MThkZm1sNjdzaWphMw==" target="_blank"
-        aria-label="Instagram">
+        rel="noopener noreferrer" aria-label="Instagram">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"
           stroke-linejoin="round">
           <rect width="20" height="20" x="2" y="2" rx="5" ry="5" />
@@ -42,7 +50,7 @@
         </svg>
       </a>
       <a class="social linkedin" href="https://in.linkedin.com/in/arvind-kumar-cse" target="_blank"
-        aria-label="LinkedIn">
+        rel="noopener noreferrer" aria-label="LinkedIn">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"
           stroke-linejoin="round">
           <path d="M16 8a6 6 0 0 1 6 6v7h-4v-7a2 2 0 0 0-2-2 2 2 0 0 0-2 2v7h-4v-7a6 6 0 0 1 6-6z" />
@@ -84,6 +92,30 @@
           </svg>
         </div>
         <span>Click branch → year → semester → subject to open Google Drive</span>
+      </div>
+
+      <!-- Android App (APK) Download Card (shown automatically when Admin publishes an APK) -->
+      <div id="apkDownloadCard" class="middle-note"
+        style="display:none; flex-direction:column; align-items:stretch; gap:10px; margin-top:12px;">
+        <div style="display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap;">
+          <div style="display:flex; align-items:center; gap:8px;">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2"
+              style="color:var(--primary); flex-shrink:0;">
+              <rect x="5" y="2" width="14" height="20" rx="2" ry="2"></rect>
+              <line x1="12" y1="18" x2="12.01" y2="18"></line>
+            </svg>
+            <div>
+              <strong style="font-size:14px;">Android App (APK)</strong>
+              <div id="apkLatestMeta" class="muted" style="font-size:12px;">Latest version available</div>
+            </div>
+          </div>
+          <button id="apkMainDownloadBtn" class="btn primary" type="button" onclick="downloadLatestApk()"
+            style="padding:7px 14px; font-size:13px;">
+            Download APK
+          </button>
+        </div>
+        <div id="apkOlderVersionsWrap"
+          style="display:none; border-top:1px solid var(--border-color); padding-top:8px; font-size:12px;"></div>
       </div>
     </aside>
 
@@ -148,6 +180,13 @@
           <polyline points="10 9 9 9 8 9" />
         </svg> Notes
       </button>
+      <button id="drawerApkBtn" class="drawer-item" style="display:none;" onclick="downloadLatestApk(); closeDrawer();">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+          <polyline points="7 10 12 15 17 10" />
+          <line x1="12" y1="15" x2="12" y2="3" />
+        </svg> Download Android APK
+      </button>
       <button class="drawer-item" onclick="alert('Contact — feature placeholder')">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
           <path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z" />
@@ -159,7 +198,7 @@
     <div class="drawer-footer" aria-hidden="false">
       <div class="drawer-footer-inner">
         <a class="social instagram" href="https://www.instagram.com/arvindmode?igsh=MThkZm1sNjdzaWphMw=="
-          target="_blank" aria-label="Instagram">
+          target="_blank" rel="noopener noreferrer" aria-label="Instagram">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"
             stroke-linejoin="round">
             <rect width="20" height="20" x="2" y="2" rx="5" ry="5" />
@@ -168,7 +207,7 @@
           </svg>
         </a>
         <a class="social linkedin" href="https://in.linkedin.com/in/arvind-kumar-cse" target="_blank"
-          aria-label="LinkedIn">
+          rel="noopener noreferrer" aria-label="LinkedIn">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"
             stroke-linejoin="round">
             <path d="M16 8a6 6 0 0 1 6 6v7h-4v-7a2 2 0 0 0-2-2 2 2 0 0 0-2 2v7h-4v-7a6 6 0 0 1 6-6z" />
@@ -254,7 +293,8 @@
           <p>Loading document securely...</p>
         </div>
         <div id="pdfCanvasContainer" class="pdf-canvas-container"></div>
-        <iframe id="pdfEmbedFrame" class="pdf-embed-frame" style="display:none;" frameborder="0"></iframe>
+        <iframe id="pdfEmbedFrame" class="pdf-embed-frame" style="display:none;" frameborder="0"
+          referrerpolicy="no-referrer"></iframe>
       </div>
     </div>
   </div>

@@ -1,0 +1,65 @@
+{
+  "rules": {
+    ".read": false,
+    ".write": false,
+
+    "pyqData": {
+      ".read": true,
+      ".write": "auth != null",
+      "$node": {
+        ".validate": "newData.isString() || newData.isNumber() || newData.isBoolean() || newData.hasChildren()"
+      }
+    },
+
+    "pdfChunks": {
+      ".read": true,
+      ".write": "auth != null",
+      "$fileId": {
+        "meta": {
+          ".validate": "newData.hasChildren(['totalChunks']) && newData.child('totalChunks').isNumber() && newData.child('totalChunks').val() >= 1 && newData.child('totalChunks').val() <= 500"
+        }
+      }
+    },
+
+    "adminConfig": {
+      ".read": "auth != null",
+      ".write": "auth != null && (!data.exists() || data.child('superAdminEmail').val() === auth.token.email)"
+    },
+
+    "subAdmins": {
+      ".read": "auth != null",
+      ".write": "auth != null && root.child('adminConfig/superAdminEmail').val() === auth.token.email",
+      "$uid": {
+        ".validate": "newData.hasChildren(['email', 'name', 'active', 'accessType'])"
+      }
+    },
+
+    "activityLogs": {
+      ".read": "auth != null && root.child('adminConfig/superAdminEmail').val() === auth.token.email",
+      ".write": "auth != null",
+      "$logId": {
+        ".validate": "newData.hasChildren(['action', 'email', 'timestamp'])"
+      }
+    },
+
+    "analytics": {
+      ".read": "auth != null && root.child('adminConfig/superAdminEmail').val() === auth.token.email",
+      ".write": "auth != null && root.child('adminConfig/superAdminEmail').val() === auth.token.email",
+      "online": { ".write": true },
+      "summary": { ".write": true },
+      "daily": { ".write": true },
+      "monthly": { ".write": true },
+      "recentVisits": { ".write": true }
+    },
+
+    "appReleases": {
+      ".read": true,
+      ".write": "auth != null && root.child('adminConfig/superAdminEmail').val() === auth.token.email"
+    },
+
+    "apkChunks": {
+      ".read": true,
+      ".write": "auth != null && root.child('adminConfig/superAdminEmail').val() === auth.token.email"
+    }
+  }
+}

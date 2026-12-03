@@ -1,6 +1,31 @@
 // admin.js
 
-// Firebase Auth & User state
+// ── Security: Admin session auto-logout after 30 minutes of inactivity ──
+const SESSION_TIMEOUT_MS = 30 * 60 * 1000; // 30 minutes
+let _sessionTimer = null;
+function _resetSessionTimer() {
+  if (!firebase.auth().currentUser) return;
+  clearTimeout(_sessionTimer);
+  _sessionTimer = setTimeout(async () => {
+    if (firebase.auth().currentUser) {
+      await handleLogout();
+      alert('Your session expired after 30 minutes of inactivity. Please log in again.');
+    }
+  }, SESSION_TIMEOUT_MS);
+}
+['click', 'keydown', 'mousemove', 'touchstart'].forEach(evt =>
+  document.addEventListener(evt, _resetSessionTimer, { passive: true })
+);
+
+// ── Security: Block right-click & save shortcuts inside PDF viewer ──
+document.addEventListener('contextmenu', function(e) {
+  if (e.target.closest && e.target.closest('#pdfViewerModal')) {
+    e.preventDefault();
+    showProtectionToast('Right-click is disabled for protected documents.');
+  }
+});
+
+
 let currentUser = null;
 let data = null;
 let currentSection = '';
@@ -12,6 +37,8 @@ let adminConfig = null;
 let currentSubAdminProfile = null;
 let allSubAdmins = {};
 let allActivityLogs = [];
+let allApkReleases = {};
+let analyticsData = { summary: {}, daily: {}, monthly: {}, online: {}, recentVisits: {} };
 let roleListenersAttached = false;
 let editingSubAdminKey = null;
 
@@ -20,6 +47,45 @@ const iconEdit = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" str
 const iconDelete = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><line x1="10" x2="10" y1="11" y2="17"/><line x1="14" x2="14" y1="11" y2="17"/></svg>`;
 const iconAdd = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" x2="12" y1="5" y2="19"/><line x1="5" x2="19" y1="12" y2="12"/></svg>`;
 const iconToggle = `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg>`;
+
+function escapeHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function escapeJsAttr(str) {
+  return escapeHtml(escapeStr(str));
+}
+
+function isSafeUrl(url) {
+  if (typeof url !== 'string') return false;
+  const trimmed = url.trim();
+  if (!trimmed || trimmed === '#') return false;
+  if (trimmed.startsWith('rtdb-pdf://') || trimmed.startsWith('rtdb-apk://')) return true;
+  if (/^data:application\/pdf(?:;base64)?,/i.test(trimmed)) return true;
+  try {
+    const parsed = new URL(trimmed, window.location.origin);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch (e) {
+    return false;
+  }
+}
+
+function isSafeImageUrl(url) {
+  if (typeof url !== 'string') return false;
+  const trimmed = url.trim();
+  if (/^data:image\/(png|jpeg|jpg|webp|gif);base64,/i.test(trimmed)) return true;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:';
+  } catch (e) {
+    return false;
+  }
+}
 
 function cleanKeys(obj) {
   if (!obj || typeof obj !== 'object') return [];
@@ -84,12 +150,14 @@ function emailToKey(email) {
 firebase.auth().onAuthStateChanged((user) => {
   currentUser = user;
   if (user) {
+    _resetSessionTimer();              // start inactivity auto-logout timer
     document.getElementById('password-section').style.display = 'none';
     document.getElementById('admin-content').style.display = 'block';
     setupRealtimeListener();
     initRoleAndPermissions(user);
     loadSection();
   } else {
+    clearTimeout(_sessionTimer);       // stop timer on logout
     document.getElementById('password-section').style.display = 'block';
     document.getElementById('admin-content').style.display = 'none';
     isSuperAdmin = false;
@@ -141,8 +209,9 @@ async function initRoleAndPermissions(user) {
     }
   } catch (err) {
     console.warn('Role initialization notice:', err);
-    // Fallback if rules block reading adminConfig
-    isSuperAdmin = true;
+    // Fail closed: never grant Super Admin on database/rule errors
+    isSuperAdmin = false;
+    currentSubAdminProfile = null;
     applyRoleUI();
   }
 }
@@ -162,6 +231,34 @@ function attachSuperAdminListeners() {
       .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
     renderActivityLogs();
   });
+
+  // Live Visitor Analytics listeners
+  firebase.database().ref('analytics/summary').on('value', (snap) => {
+    analyticsData.summary = snap.val() || {};
+    renderAnalyticsDashboard();
+  });
+  firebase.database().ref('analytics/online').on('value', (snap) => {
+    analyticsData.online = snap.val() || {};
+    renderAnalyticsDashboard();
+  });
+  firebase.database().ref('analytics/daily').limitToLast(366).on('value', (snap) => {
+    analyticsData.daily = snap.val() || {};
+    renderAnalyticsDashboard();
+  });
+  firebase.database().ref('analytics/monthly').limitToLast(12).on('value', (snap) => {
+    analyticsData.monthly = snap.val() || {};
+    renderAnalyticsDashboard();
+  });
+  firebase.database().ref('analytics/recentVisits').limitToLast(30).on('value', (snap) => {
+    analyticsData.recentVisits = snap.val() || {};
+    renderAnalyticsDashboard();
+  });
+
+  // Live Android APK releases listener
+  firebase.database().ref('appReleases').on('value', (snap) => {
+    allApkReleases = snap.val() || {};
+    renderApkReleasesList();
+  });
 }
 
 function applyRoleUI() {
@@ -170,6 +267,8 @@ function applyRoleUI() {
   const accessBanner = document.getElementById('subAdminAccessBanner');
   const accessText = document.getElementById('subAdminAccessText');
   const importExportRow = document.getElementById('importExportRow');
+  const backupRow = document.getElementById('backupRow');
+  const r2ConfigCard = document.getElementById('r2ConfigCard');
 
   if (isSuperAdmin) {
     if (roleBadge) {
@@ -177,9 +276,16 @@ function applyRoleUI() {
       roleBadge.className = 'role-badge super';
     }
     superBtns.forEach(el => {
-      el.style.display = (el.id === 'importExportRow') ? 'flex' : 'inline-flex';
+      if (el.id === 'importExportRow' || el.id === 'backupRow' || el.id === 'r2ConfigCard') {
+        el.style.display = 'flex';
+      } else {
+        el.style.display = 'inline-flex';
+      }
     });
     if (importExportRow) importExportRow.style.display = 'flex';
+    if (backupRow) backupRow.style.display = 'flex';
+    if (r2ConfigCard) r2ConfigCard.style.display = 'flex';
+    loadR2ConfigUI();
     if (accessBanner) accessBanner.style.display = 'none';
     syncSectionSelectOptions(null);
     populatePermissionCheckboxes('create');
@@ -187,6 +293,8 @@ function applyRoleUI() {
   } else {
     superBtns.forEach(el => { el.style.display = 'none'; });
     if (importExportRow) importExportRow.style.display = 'none';
+    if (backupRow) backupRow.style.display = 'none';
+    if (r2ConfigCard) r2ConfigCard.style.display = 'none';
     switchAdminTab('content');
 
     if (!currentSubAdminProfile) {
@@ -196,7 +304,7 @@ function applyRoleUI() {
       }
       if (accessBanner && accessText) {
         accessBanner.style.display = 'flex';
-        accessText.innerHTML = `<strong>Access Revoked / Not Found:</strong> Aapka email (${currentUser ? currentUser.email : ''}) kisi active Sub-Admin list me nahi hai. Main Admin se sampark karein.`;
+        accessText.innerHTML = `<strong>Access Revoked / Not Found:</strong> Aapka email (${escapeHtml(currentUser ? currentUser.email : '')}) kisi active Sub-Admin list me nahi hai. Main Admin se sampark karein.`;
       }
       return;
     }
@@ -218,10 +326,10 @@ function applyRoleUI() {
       if (!active) {
         accessText.innerHTML = `<strong>Account Paused:</strong> Main Admin ne aapka access abhi pause kar diya hai.`;
       } else {
-        const secs = (currentSubAdminProfile.sections || []).map(s => s.toUpperCase()).join(', ') || 'None';
-        const brs = (currentSubAdminProfile.branches || ['ALL']).join(', ');
-        const sems = (currentSubAdminProfile.semesters || ['ALL']).join(', ');
-        accessText.innerHTML = `<strong>${currentSubAdminProfile.name}</strong> (${currentSubAdminProfile.email}) &bull; <strong>Access:</strong> ${accessLabel}<br><span style="font-size:12px;color:var(--muted);"><strong>Sections:</strong> ${secs} &bull; <strong>Branches:</strong> ${brs} &bull; <strong>Semesters:</strong> ${sems}</span>`;
+        const secs = escapeHtml((currentSubAdminProfile.sections || []).map(s => s.toUpperCase()).join(', ') || 'None');
+        const brs = escapeHtml((currentSubAdminProfile.branches || ['ALL']).join(', '));
+        const sems = escapeHtml((currentSubAdminProfile.semesters || ['ALL']).join(', '));
+        accessText.innerHTML = `<strong>${escapeHtml(currentSubAdminProfile.name)}</strong> (${escapeHtml(currentSubAdminProfile.email)}) &bull; <strong>Access:</strong> ${escapeHtml(accessLabel)}<br><span style="font-size:12px;color:var(--muted);"><strong>Sections:</strong> ${secs} &bull; <strong>Branches:</strong> ${brs} &bull; <strong>Semesters:</strong> ${sems}</span>`;
       }
     }
 
@@ -257,13 +365,19 @@ function switchAdminTab(tabName) {
   });
   const panes = {
     content: document.getElementById('tab-content'),
+    analytics: document.getElementById('tab-analytics'),
+    apk: document.getElementById('tab-apk'),
     subadmins: document.getElementById('tab-subadmins'),
     logs: document.getElementById('tab-logs')
   };
   Object.keys(panes).forEach(k => {
     if (panes[k]) panes[k].style.display = (k === tabName) ? 'block' : 'none';
   });
-  if (tabName === 'subadmins') {
+  if (tabName === 'analytics') {
+    renderAnalyticsDashboard();
+  } else if (tabName === 'apk') {
+    renderApkReleasesList();
+  } else if (tabName === 'subadmins') {
     populatePermissionCheckboxes('create');
     renderSubAdminsList();
   } else if (tabName === 'logs') {
@@ -407,8 +521,8 @@ function populatePermissionCheckboxes(prefix, selectedBranches = ['ALL'], select
     const branches = getAllKnownBranches();
     const isAllBr = selectedBranches.includes('ALL');
     brContainer.innerHTML = `
-      <label class="perm-chip"><input type="checkbox" value="ALL" ${isAllBr ? 'checked' : ''} onchange="toggleAllChip(this, '${prefix}PermBranches')"> All Branches</label>
-      ${branches.map(b => `<label class="perm-chip"><input type="checkbox" value="${b}" ${!isAllBr && selectedBranches.some(x => (x || '').trim().toLowerCase() === b.toLowerCase()) ? 'checked' : ''} onchange="uncheckAllChip('${prefix}PermBranches')"> ${b}</label>`).join('')}
+      <label class="perm-chip"><input type="checkbox" value="ALL" ${isAllBr ? 'checked' : ''} onchange="toggleAllChip(this, '${escapeJsAttr(prefix)}PermBranches')"> All Branches</label>
+      ${branches.map(b => `<label class="perm-chip"><input type="checkbox" value="${escapeHtml(b)}" ${!isAllBr && selectedBranches.some(x => (x || '').trim().toLowerCase() === b.toLowerCase()) ? 'checked' : ''} onchange="uncheckAllChip('${escapeJsAttr(prefix)}PermBranches')"> ${escapeHtml(b)}</label>`).join('')}
     `;
   }
 
@@ -416,8 +530,8 @@ function populatePermissionCheckboxes(prefix, selectedBranches = ['ALL'], select
     const sems = getAllKnownSemesters();
     const isAllSem = selectedSemesters.includes('ALL');
     semContainer.innerHTML = `
-      <label class="perm-chip"><input type="checkbox" value="ALL" ${isAllSem ? 'checked' : ''} onchange="toggleAllChip(this, '${prefix}PermSemesters')"> All Semesters</label>
-      ${sems.map(s => `<label class="perm-chip"><input type="checkbox" value="${s}" ${!isAllSem && selectedSemesters.some(x => x.toLowerCase() === s.toLowerCase()) ? 'checked' : ''} onchange="uncheckAllChip('${prefix}PermSemesters')"> ${s}</label>`).join('')}
+      <label class="perm-chip"><input type="checkbox" value="ALL" ${isAllSem ? 'checked' : ''} onchange="toggleAllChip(this, '${escapeJsAttr(prefix)}PermSemesters')"> All Semesters</label>
+      ${sems.map(s => `<label class="perm-chip"><input type="checkbox" value="${escapeHtml(s)}" ${!isAllSem && selectedSemesters.some(x => x.toLowerCase() === s.toLowerCase()) ? 'checked' : ''} onchange="uncheckAllChip('${escapeJsAttr(prefix)}PermSemesters')"> ${escapeHtml(s)}</label>`).join('')}
     `;
   }
 }
@@ -534,24 +648,24 @@ function renderSubAdminsList() {
         : sa.accessType === 'read_only'
           ? 'View Only'
           : 'Add & Update Only (No Delete)';
-    const secs = (sa.sections || []).map(s => s.toUpperCase()).join(', ') || 'None';
-    const brs = (sa.branches || ['ALL']).join(', ');
-    const sems = (sa.semesters || ['ALL']).join(', ');
+    const secs = escapeHtml((sa.sections || []).map(s => s.toUpperCase()).join(', ') || 'None');
+    const brs = escapeHtml((sa.branches || ['ALL']).join(', '));
+    const sems = escapeHtml((sa.semesters || ['ALL']).join(', '));
 
     return `
       <div class="subadmin-row">
         <div class="subadmin-info">
-          <div style="font-weight:700; font-size:15px;">${sa.name || 'Sub-Admin'} <span class="muted" style="font-weight:500; font-size:13px;">(${sa.email})</span></div>
+          <div style="font-weight:700; font-size:15px;">${escapeHtml(sa.name || 'Sub-Admin')} <span class="muted" style="font-weight:500; font-size:13px;">(${escapeHtml(sa.email)})</span></div>
           <div class="subadmin-tags">
-            <span class="perm-tag ${typeClass}">${typeLabel}</span>
+            <span class="perm-tag ${typeClass}">${escapeHtml(typeLabel)}</span>
             <span class="perm-tag">Sections: ${secs}</span>
             <span class="perm-tag">Branches: ${brs}</span>
             <span class="perm-tag">Semesters: ${sems}</span>
           </div>
         </div>
         <div style="display:flex; gap:8px; flex-wrap:wrap;">
-          <button class="btn primary" style="padding:8px 12px; font-size:12px;" onclick="openEditAccessModal('${key}')">Edit Access</button>
-          <button class="btn" style="padding:8px 12px; font-size:12px; color:#ef4444;" onclick="removeSubAdmin('${key}')">Remove</button>
+          <button class="btn primary" style="padding:8px 12px; font-size:12px;" onclick="openEditAccessModal('${escapeJsAttr(key)}')">Edit Access</button>
+          <button class="btn" style="padding:8px 12px; font-size:12px; color:#ef4444;" onclick="removeSubAdmin('${escapeJsAttr(key)}')">Remove</button>
         </div>
       </div>
     `;
@@ -645,17 +759,18 @@ function renderActivityLogs() {
 
   container.innerHTML = filtered.map(log => {
     const timeStr = log.timestamp ? new Date(log.timestamp).toLocaleString() : '';
+    const actionSafe = escapeHtml(log.action || 'UPDATE');
     return `
       <div class="log-item">
         <div class="log-top">
           <div>
-            <span class="log-actor">${log.actorName || 'Admin'}</span>
-            <span class="log-email">(${log.actorEmail || ''}) • ${log.actorRole || ''}</span>
+            <span class="log-actor">${escapeHtml(log.actorName || 'Admin')}</span>
+            <span class="log-email">(${escapeHtml(log.actorEmail || '')}) • ${escapeHtml(log.actorRole || '')}</span>
           </div>
-          <span class="log-action-badge ${log.action || 'UPDATE'}">${log.action || 'UPDATE'}</span>
+          <span class="log-action-badge ${actionSafe}">${actionSafe}</span>
         </div>
-        <div class="log-target"><strong>[${(log.section || '').toUpperCase()}]</strong> ${log.target || ''}</div>
-        <div class="log-time">${timeStr}</div>
+        <div class="log-target"><strong>[${escapeHtml((log.section || '').toUpperCase())}]</strong> ${escapeHtml(log.target || '')}</div>
+        <div class="log-time">${escapeHtml(timeStr)}</div>
       </div>
     `;
   }).join('');
@@ -666,6 +781,406 @@ async function clearActivityLogs() {
   const confirmed = await showModal('Clear Activity Logs', 'Delete all recorded activity logs?', false);
   if (confirmed) {
     await firebase.database().ref('activityLogs').remove();
+  }
+}
+
+// ── Live Visitor Analytics Dashboard Renderer ──
+function renderAnalyticsDashboard() {
+  const summary = (analyticsData && analyticsData.summary) || {};
+  const devices = summary.devices || {};
+  const onlineObj = (analyticsData && analyticsData.online) || {};
+  const onlineEntries = Object.values(onlineObj);
+
+  const mobileCount = Number(devices.mobile || 0);
+  const laptopCount = Number(devices.laptop || 0);
+  const tabletCount = Number(devices.tablet || 0);
+  const otherCount = Number(devices.other || 0);
+  const combinedOther = tabletCount + otherCount;
+
+  const setTxt = (id, val) => {
+    const el = document.getElementById(id);
+    if (el) el.textContent = String(val);
+  };
+
+  setTxt('anLiveOnline', onlineEntries.length);
+  setTxt('anTotalVisits', Number(summary.totalVisits || 0).toLocaleString());
+  setTxt('anUniqueUsers', Number(summary.uniqueUsers || 0).toLocaleString());
+  setTxt('anMobileUsers', mobileCount.toLocaleString());
+  setTxt('anLaptopUsers', laptopCount.toLocaleString());
+  setTxt('anOtherUsers', combinedOther.toLocaleString());
+  setTxt('anPdfViews', Number(summary.pdfViews || 0).toLocaleString());
+
+  // Device Breakdown Bars
+  const barsEl = document.getElementById('anDeviceBars');
+  if (barsEl) {
+    const totalDev = mobileCount + laptopCount + tabletCount + otherCount;
+    const rows = [
+      { label: 'Mobile', count: mobileCount, color: '#4f46e5' },
+      { label: 'Laptop / Desktop', count: laptopCount, color: '#10b981' },
+      { label: 'Tablet', count: tabletCount, color: '#f59e0b' },
+      { label: 'Other', count: otherCount, color: '#64748b' }
+    ];
+    barsEl.innerHTML = totalDev === 0
+      ? '<p class="muted" style="margin:0;">Abhi koi visitor data record nahi hua hai.</p>'
+      : rows.map(r => {
+          const pct = totalDev > 0 ? Math.round((r.count / totalDev) * 100) : 0;
+          return `
+            <div style="margin-bottom:10px;">
+              <div style="display:flex; justify-content:space-between; margin-bottom:4px;">
+                <span><strong>${escapeHtml(r.label)}</strong></span>
+                <span>${r.count.toLocaleString()} (${pct}%)</span>
+              </div>
+              <div style="height:8px; background:var(--border-color); border-radius:4px; overflow:hidden;">
+                <div style="height:100%; width:${pct}%; background:${r.color}; border-radius:4px;"></div>
+              </div>
+            </div>
+          `;
+        }).join('');
+  }
+
+  // OS & Browser Breakdown
+  const osEl = document.getElementById('anOsBrowserList');
+  if (osEl) {
+    const osEntries = Object.entries(summary.os || {}).sort((a, b) => b[1] - a[1]);
+    const brEntries = Object.entries(summary.browsers || {}).sort((a, b) => b[1] - a[1]);
+    const renderChips = (title, items) => {
+      if (items.length === 0) return '';
+      return `<div style="margin-bottom:10px;"><div style="font-weight:600; margin-bottom:6px;">${escapeHtml(title)}</div><div style="display:flex; flex-wrap:wrap; gap:6px;">${items.map(([k, v]) => `<span class="role-badge" style="font-size:12px;">${escapeHtml(k)}: ${Number(v).toLocaleString()}</span>`).join('')}</div></div>`;
+    };
+    const html = renderChips('Operating Systems', osEntries) + renderChips('Browsers', brEntries);
+    osEl.innerHTML = html || '<p class="muted" style="margin:0;">No OS/Browser data yet.</p>';
+  }
+
+  // Shared table renderer for Monthly (1 Year) and Daily (up to 366 Days)
+  const renderTrafficTable = (keys, sourceObj, colLabel) => {
+    if (keys.length === 0) return '<p class="muted" style="margin:0;">Abhi traffic record nahi hai.</p>';
+    return `
+      <table style="width:100%; border-collapse:collapse; text-align:left;">
+        <thead>
+          <tr style="border-bottom:1px solid var(--border-color); color:var(--muted);">
+            <th style="padding:8px 6px;">${escapeHtml(colLabel)}</th>
+            <th style="padding:8px 6px;">Visits</th>
+            <th style="padding:8px 6px;">Mobile</th>
+            <th style="padding:8px 6px;">Laptop</th>
+            <th style="padding:8px 6px;">Other</th>
+            <th style="padding:8px 6px;">PDFs Opened</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${keys.map(k => {
+            const row = sourceObj[k] || {};
+            return `
+              <tr style="border-bottom:1px solid var(--border-color);">
+                <td style="padding:8px 6px; font-weight:600;">${escapeHtml(k)}</td>
+                <td style="padding:8px 6px;">${Number(row.visits || 0).toLocaleString()}</td>
+                <td style="padding:8px 6px;">${Number(row.mobile || 0).toLocaleString()}</td>
+                <td style="padding:8px 6px;">${Number(row.laptop || 0).toLocaleString()}</td>
+                <td style="padding:8px 6px;">${Number(row.other || 0).toLocaleString()}</td>
+                <td style="padding:8px 6px;">${Number(row.pdfViews || 0).toLocaleString()}</td>
+              </tr>
+            `;
+          }).join('')}
+        </tbody>
+      </table>
+    `;
+  };
+
+  // Monthly Traffic Summary (1 Year)
+  const monthlyEl = document.getElementById('anMonthlyTable');
+  if (monthlyEl) {
+    const monthlyObj = (analyticsData && analyticsData.monthly) || {};
+    const months = Object.keys(monthlyObj).sort((a, b) => b.localeCompare(a)).slice(0, 12);
+    monthlyEl.innerHTML = renderTrafficTable(months, monthlyObj, 'Month');
+  }
+
+  // Daily Traffic Table (filtered by selected range up to 366 days)
+  const dailyEl = document.getElementById('anDailyTable');
+  if (dailyEl) {
+    const dailyObj = (analyticsData && analyticsData.daily) || {};
+    const rangeEl = document.getElementById('anDailyRange');
+    const maxDays = rangeEl ? parseInt(rangeEl.value, 10) || 366 : 366;
+    const days = Object.keys(dailyObj).sort((a, b) => b.localeCompare(a)).slice(0, maxDays);
+    dailyEl.innerHTML = renderTrafficTable(days, dailyObj, 'Date');
+  }
+
+  // Recent Visitors List
+  const recentEl = document.getElementById('anRecentVisitors');
+  if (recentEl) {
+    const recentObj = (analyticsData && analyticsData.recentVisits) || {};
+    const items = Object.values(recentObj).sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+    if (items.length === 0) {
+      recentEl.innerHTML = '<p class="muted" style="margin:0;">No recent visits yet.</p>';
+    } else {
+      recentEl.innerHTML = items.map(v => {
+        const timeStr = v.timestamp ? new Date(v.timestamp).toLocaleString() : '—';
+        const devLabel = v.device === 'mobile' ? 'Mobile' : (v.device === 'laptop' ? 'Laptop/Desktop' : (v.device === 'tablet' ? 'Tablet' : 'Other'));
+        const badgeText = v.isNewUser ? 'New User' : 'Returning';
+        return `
+          <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; padding:8px 4px; border-bottom:1px solid var(--border-color);">
+            <div>
+              <strong>${escapeHtml(devLabel)}</strong> &bull; ${escapeHtml(v.os || 'Unknown')} &bull; ${escapeHtml(v.browser || 'Unknown')}
+              <span class="muted" style="font-size:12px;">(${escapeHtml(v.screen || '')})</span>
+            </div>
+            <div style="display:flex; align-items:center; gap:8px;">
+              <span class="role-badge" style="font-size:11px;">${escapeHtml(badgeText)}</span>
+              <span class="muted" style="font-size:12px;">${escapeHtml(timeStr)}</span>
+            </div>
+          </div>
+        `;
+      }).join('');
+    }
+  }
+}
+
+function exportTrafficCsv() {
+  if (!isSuperAdmin) return;
+  const dailyObj = (analyticsData && analyticsData.daily) || {};
+  const days = Object.keys(dailyObj).sort((a, b) => b.localeCompare(a)).slice(0, 366);
+  const lines = ['Date,Visits,Mobile,Laptop,Other,PDFs Opened'];
+  days.forEach(d => {
+    const r = dailyObj[d] || {};
+    lines.push(`${d},${Number(r.visits || 0)},${Number(r.mobile || 0)},${Number(r.laptop || 0)},${Number(r.other || 0)},${Number(r.pdfViews || 0)}`);
+  });
+  const blob = new Blob([lines.join('\n')], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `pyq-traffic-1year-${new Date().toISOString().slice(0, 10)}.csv`;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+async function resetAnalyticsData() {
+  if (!isSuperAdmin) return;
+  const confirmed = await showModal('Reset Analytics', 'Kya aap saara visitor analytics data reset karna chahte hain?', false);
+  if (confirmed && window.firebase && firebase.database) {
+    await firebase.database().ref('analytics').remove();
+    analyticsData = { summary: {}, daily: {}, monthly: {}, online: {}, recentVisits: {} };
+    renderAnalyticsDashboard();
+  }
+}
+
+// ============================================
+// Android APK Releases Manager (Upload / Add / Delete)
+// ============================================
+function handleApkFileSelect(input) {
+  const label = document.getElementById('apkFileLabel');
+  if (!label) return;
+  if (input.files && input.files[0]) {
+    const f = input.files[0];
+    if (f.size > MAX_PDF_SIZE_BYTES) {
+      label.textContent = `Too Large (${formatFileSize(f.size)}) - Max 100 MB`;
+      label.style.color = '#ef4444';
+    } else {
+      label.textContent = `${f.name} (${formatFileSize(f.size)})`;
+      label.style.color = 'var(--primary)';
+    }
+  } else {
+    label.textContent = 'Or Upload .apk File (Max 100 MB)';
+    label.style.color = '';
+  }
+}
+
+async function uploadApkSmart(file, progressWrap, progressBar, btn) {
+  if (file.size > MAX_PDF_SIZE_BYTES) {
+    throw new Error(`APK size (${formatFileSize(file.size)}) 100 MB limit se badi hai.`);
+  }
+  let latestPct = 0;
+  let latestStatus = 'Uploading APK';
+  const renderProg = () => {
+    if (progressBar) {
+      progressBar.style.width = latestPct + '%';
+      progressBar.textContent = latestPct + '%';
+    }
+    if (btn) btn.textContent = `${latestStatus} (${latestPct}%)`;
+  };
+  if (progressWrap) progressWrap.style.display = 'block';
+  renderProg();
+
+  // Prefer Cloudflare R2 if configured
+  const r2Cfg = getR2Config();
+  if (r2Cfg) {
+    return await uploadToR2(
+      file,
+      r2Cfg,
+      (pct) => { latestPct = Math.round(pct); renderProg(); },
+      (st) => { latestStatus = st || 'Uploading APK'; renderProg(); }
+    );
+  }
+
+  latestStatus = 'Reading APK';
+  renderProg();
+  const dataUrl = await fileToDataUrl(file, (pct) => {
+    latestPct = Math.round(pct * 0.2);
+    renderProg();
+  });
+
+  const apkId = 'apk_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
+  const chunkSize = 1024 * 1024; // 1 MB chunks
+  const totalChunks = Math.ceil(dataUrl.length / chunkSize);
+  const chunksRef = firebase.database().ref(`apkChunks/${apkId}`);
+
+  latestStatus = 'Uploading APK';
+  latestPct = 20;
+  renderProg();
+
+  const metaPromise = chunksRef.child('meta').set({
+    name: file.name,
+    size: file.size,
+    totalChunks: totalChunks,
+    createdAt: Date.now()
+  });
+
+  let completed = 0;
+  let nextIdx = 0;
+  const CONCURRENCY = 5;
+  async function worker() {
+    while (nextIdx < totalChunks) {
+      const i = nextIdx++;
+      const chunk = dataUrl.slice(i * chunkSize, (i + 1) * chunkSize);
+      await chunksRef.child(`chunks/${i}`).set(chunk);
+      completed++;
+      latestPct = 20 + Math.round((completed / totalChunks) * 80);
+      latestStatus = `Uploading ${completed}/${totalChunks}`;
+      renderProg();
+    }
+  }
+  const workers = Array.from({ length: Math.min(CONCURRENCY, totalChunks) }, () => worker());
+  await Promise.all([metaPromise, ...workers]);
+
+  latestPct = 100;
+  latestStatus = 'Published';
+  renderProg();
+  return `rtdb-apk://${apkId}?size=${file.size}`;
+}
+
+async function handlePublishApk(e) {
+  if (e && e.preventDefault) e.preventDefault();
+  if (!isSuperAdmin) {
+    await showModal('Access Denied', 'Only Main Super Admin can publish APK versions.', false);
+    return;
+  }
+
+  const versionEl = document.getElementById('apkVersionInput');
+  const notesEl = document.getElementById('apkNotesInput');
+  const linkEl = document.getElementById('apkLinkInput');
+  const fileEl = document.getElementById('apkFileInput');
+  const progressWrap = document.getElementById('apkProgressWrap');
+  const progressBar = document.getElementById('apkProgressBar');
+  const btn = document.getElementById('publishApkBtn');
+
+  const version = versionEl ? versionEl.value.trim() : '';
+  const notes = notesEl ? notesEl.value.trim() : '';
+  const linkVal = linkEl ? linkEl.value.trim() : '';
+  const file = fileEl && fileEl.files && fileEl.files[0] ? fileEl.files[0] : null;
+
+  if (!version) {
+    await showModal('Warning', 'Please enter a Version Name (e.g. v1.0.0).', false);
+    return;
+  }
+  if (!file && !linkVal) {
+    await showModal('Warning', 'Please paste an APK download link OR choose an .apk file.', false);
+    return;
+  }
+  if (!file && !isSafeUrl(linkVal)) {
+    await showModal('Invalid URL', 'Please enter a valid http/https APK download link.', false);
+    return;
+  }
+
+  btn.disabled = true;
+  try {
+    let finalUrl = linkVal;
+    let fileName = `CollegePYQ-${version}.apk`;
+    let size = 0;
+
+    if (file) {
+      fileName = file.name || fileName;
+      size = file.size || 0;
+      finalUrl = await uploadApkSmart(file, progressWrap, progressBar, btn);
+    }
+
+    const releaseId = 'rel_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6);
+    await firebase.database().ref(`appReleases/${releaseId}`).set({
+      version,
+      notes,
+      url: finalUrl,
+      fileName,
+      size,
+      createdAt: Date.now()
+    });
+
+    await logActivity('ADD', 'apk', `Published Android APK ${version} (${file ? formatFileSize(size) : 'Link'})`);
+    if (versionEl) versionEl.value = '';
+    if (notesEl) notesEl.value = '';
+    if (linkEl) linkEl.value = '';
+    if (fileEl) fileEl.value = '';
+    handleApkFileSelect({ files: [] });
+    if (progressWrap) progressWrap.style.display = 'none';
+    await showModal('Success', `Android APK ${version} published successfully! Users can now download it.`, false);
+  } catch (err) {
+    await showModal('Upload Error', 'Failed to publish APK: ' + (err.message || err), false);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = 'Publish APK Version';
+  }
+}
+
+function renderApkReleasesList() {
+  const container = document.getElementById('apkReleasesList');
+  if (!container) return;
+  const items = Object.keys(allApkReleases || {}).map(id => ({ id, ...allApkReleases[id] }))
+    .sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+
+  if (items.length === 0) {
+    container.innerHTML = '<p class="muted">Abhi koi APK version publish nahi kiya gaya hai. Upar form se add karein.</p>';
+    return;
+  }
+
+  container.innerHTML = items.map((rel, idx) => {
+    const isLatest = idx === 0;
+    const sizeText = rel.size ? formatFileSize(rel.size) : getPdfSizeText(rel.url || '');
+    const dateStr = rel.createdAt ? new Date(rel.createdAt).toLocaleString() : '—';
+    const isRtdb = typeof rel.url === 'string' && rel.url.startsWith('rtdb-apk://');
+    return `
+      <div class="subadmin-item">
+        <div class="subadmin-item-head">
+          <div>
+            <strong>${escapeHtml(rel.version || 'APK')}</strong>
+            ${isLatest ? '<span class="role-badge super" style="margin-left:6px;">Latest</span>' : ''}
+            ${sizeText ? `<span class="role-badge" style="margin-left:6px;">${escapeHtml(sizeText)}</span>` : ''}
+            <span class="role-badge" style="margin-left:6px;">${isRtdb ? 'Uploaded APK' : 'External Link'}</span>
+            <div class="muted" style="font-size:12px; margin-top:4px;">
+              ${escapeHtml(rel.fileName || '')} &bull; ${escapeHtml(dateStr)}
+              ${rel.notes ? `<br>${escapeHtml(rel.notes)}` : ''}
+            </div>
+          </div>
+          <div style="display:flex; gap:8px; align-items:center;">
+            <button class="btn" type="button" style="color:#ef4444; font-size:12px; padding:6px 12px;" onclick="deleteApkRelease('${escapeJsAttr(rel.id)}')">Delete</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }).join('');
+}
+
+async function deleteApkRelease(releaseId) {
+  if (!isSuperAdmin) return;
+  const rel = allApkReleases[releaseId];
+  if (!rel) return;
+  const confirmed = await showModal('Delete APK Version', `Delete APK "${rel.version || releaseId}"? Users will no longer see this version.`, false);
+  if (!confirmed) return;
+
+  try {
+    if (typeof rel.url === 'string' && rel.url.startsWith('rtdb-apk://')) {
+      const apkId = rel.url.replace('rtdb-apk://', '').split('?')[0];
+      if (apkId) {
+        await firebase.database().ref(`apkChunks/${apkId}`).remove();
+      }
+    }
+    await firebase.database().ref(`appReleases/${releaseId}`).remove();
+    await logActivity('DELETE', 'apk', `Deleted Android APK ${rel.version || releaseId}`);
+  } catch (err) {
+    await showModal('Error', 'Failed to delete APK: ' + (err.message || err), false);
   }
 }
 
@@ -751,6 +1266,7 @@ async function saveData() {
     } catch (storageErr) {
       console.warn('localStorage quota notice (skipping local cache):', storageErr);
     }
+    try { autoBackupToLocalStorage(); } catch (bErr) { console.warn('Auto-backup notice:', bErr); }
     updateStorageStats();
     if (window.firebase && firebase.database) {
       updateSyncStatus('syncing', 'Saving to Realtime DB...');
@@ -847,12 +1363,14 @@ function handleAdminSubjectClick(event, branch, year, sem, subject) {
   }
 }
 
-// Helper: Deep merge objects
+// Helper: Deep merge objects (prototype-pollution safe)
 function deepMerge(target, source) {
-  const result = { ...target };
-  for (const key in source) {
+  const result = { ...(target && typeof target === 'object' ? target : {}) };
+  if (!source || typeof source !== 'object') return result;
+  for (const key of Object.keys(source)) {
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
     if (source[key] && typeof source[key] === 'object' && !Array.isArray(source[key])) {
-      result[key] = deepMerge(target[key] || {}, source[key]);
+      result[key] = deepMerge(result[key] || {}, source[key]);
     } else {
       result[key] = source[key];
     }
@@ -861,6 +1379,33 @@ function deepMerge(target, source) {
 }
 
 // Custom Modal for standard alerts/prompts
+function showHtmlModal(title, htmlContent) {
+  return new Promise(resolve => {
+    const overlay = document.getElementById('adminModal');
+    const titleEl = document.getElementById('modalTitle');
+    const messageEl = document.getElementById('modalMessage');
+    const inputEl = document.getElementById('modalInput');
+    const cancelBtn = document.getElementById('modalCancel');
+    const confirmBtn = document.getElementById('modalConfirm');
+
+    titleEl.textContent = title;
+    messageEl.innerHTML = htmlContent;
+    inputEl.style.display = 'none';
+    inputEl.value = '';
+
+    const cleanup = () => {
+      overlay.classList.remove('show');
+      messageEl.innerHTML = '';
+      cancelBtn.onclick = null;
+      confirmBtn.onclick = null;
+    };
+
+    cancelBtn.onclick = () => { cleanup(); resolve(null); };
+    confirmBtn.onclick = () => { cleanup(); resolve(true); };
+    overlay.classList.add('show');
+  });
+}
+
 function showModal(title, message, withInput = false, defaultValue = '') {
   return new Promise(resolve => {
     const overlay = document.getElementById('adminModal');
@@ -902,17 +1447,53 @@ function showModal(title, message, withInput = false, defaultValue = '') {
   });
 }
 
+// ── Brute-Force Lockout (client-side layer; Firebase also rate-limits server-side) ──
+const LOGIN_MAX_ATTEMPTS = 5;      // allowed failures before lockout
+const LOGIN_LOCKOUT_MS  = 300000;  // 5-minute lockout
+let loginAttempts = 0;
+let loginLockedUntil = 0;
+
 // Auth Handlers
 async function handleAuth(e) {
   if (e && e.preventDefault) e.preventDefault();
+
+  // Brute-force check
+  const now = Date.now();
+  if (loginLockedUntil > now) {
+    const secsLeft = Math.ceil((loginLockedUntil - now) / 1000);
+    const help = document.getElementById('login-help');
+    if (help) {
+      help.textContent = `Too many failed attempts. Please wait ${secsLeft} seconds before trying again.`;
+      help.style.color = 'crimson';
+    }
+    return;
+  }
+
   const emailEl = document.getElementById('email');
   const pwdEl = document.getElementById('password');
   const email = emailEl ? emailEl.value.trim() : '';
   const pwd = pwdEl ? pwdEl.value : '';
   const help = document.getElementById('login-help');
 
+  // Basic client-side input validation
+  if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    if (help) { help.textContent = 'Please enter a valid email address.'; help.style.color = 'crimson'; }
+    return;
+  }
+  if (!pwd || pwd.length < 6) {
+    if (help) { help.textContent = 'Password must be at least 6 characters.'; help.style.color = 'crimson'; }
+    return;
+  }
+
+  // Disable login button during request to prevent double-submit
+  const loginBtn = document.getElementById('loginBtn');
+  if (loginBtn) { loginBtn.disabled = true; loginBtn.querySelector('span').textContent = 'Signing in...'; }
+
   try {
     await firebase.auth().signInWithEmailAndPassword(email, pwd);
+    // Success: reset lockout
+    loginAttempts = 0;
+    loginLockedUntil = 0;
     if (emailEl) emailEl.value = '';
     if (pwdEl) pwdEl.value = '';
     if (help) {
@@ -920,17 +1501,38 @@ async function handleAuth(e) {
       help.style.color = 'inherit';
     }
   } catch (error) {
-    if (help) {
-      help.textContent = error.message;
-      help.style.color = 'crimson';
+    // Track failed attempts
+    loginAttempts++;
+    if (loginAttempts >= LOGIN_MAX_ATTEMPTS) {
+      loginLockedUntil = Date.now() + LOGIN_LOCKOUT_MS;
+      loginAttempts = 0;
+      if (help) {
+        help.textContent = `Account temporarily locked after ${LOGIN_MAX_ATTEMPTS} failed attempts. Try again in 5 minutes.`;
+        help.style.color = 'crimson';
+      }
     } else {
-      await showModal('Error', error.message, false);
+      const remaining = LOGIN_MAX_ATTEMPTS - loginAttempts;
+      // Show generic message (don't reveal whether email exists or not)
+      let msg = 'Invalid email or password.';
+      if (remaining <= 2) msg += ` ${remaining} attempt${remaining === 1 ? '' : 's'} remaining before lockout.`;
+      if (help) { help.textContent = msg; help.style.color = 'crimson'; }
     }
+  } finally {
+    if (loginBtn) { loginBtn.disabled = false; loginBtn.querySelector('span').textContent = 'Login to Dashboard'; }
   }
 }
 
 async function handleLogout() {
   try {
+    clearTimeout(_sessionTimer);       // cancel session auto-logout timer
+    pdfDocCache.clear();               // clear cached PDF documents on logout
+    isSuperAdmin = false;
+    currentSubAdminProfile = null;
+    adminConfig = null;
+    allSubAdmins = {};
+    allActivityLogs = [];
+    allApkReleases = {};
+    analyticsData = { summary: {}, daily: {}, monthly: {}, online: {}, recentVisits: {} };
     await firebase.auth().signOut();
   } catch (error) {
     await showModal('Error', 'Failed to log out.', false);
@@ -979,20 +1581,20 @@ function buildAdminSection() {
     branchDiv.className = 'branch';
     branchDiv.innerHTML = `
       <div class="branch-head" onclick="toggleNode(this)">
-        <span class="toggler">${iconToggle}</span> ${branchName}
+        <span class="toggler">${iconToggle}</span> ${escapeHtml(branchName)}
         <div class="action-bar" onclick="event.stopPropagation()">
-          ${allowDelete ? `<button class="btn-icon" onclick="deleteBranch('${escapeStr(branchName)}')" aria-label="Delete Branch" title="Delete Branch">${iconDelete}</button>` : ''}
+          ${allowDelete ? `<button class="btn-icon" onclick="deleteBranch('${escapeJsAttr(branchName)}')" aria-label="Delete Branch" title="Delete Branch">${iconDelete}</button>` : ''}
         </div>
       </div>
       <div class="branch-body">
         <div class="body-inner">
-        ${cleanKeys(sectionData[branchName]).sort((a, b) => b - a).map(year => `
+        ${sortYears(cleanKeys(sectionData[branchName])).map(year => `
           <div class="year">
             <div class="year-head" onclick="toggleNode(this)">
-              <span class="toggler">${iconToggle}</span> ${year}
+              <span class="toggler">${iconToggle}</span> ${escapeHtml(year)}
               <div class="action-bar" onclick="event.stopPropagation()">
-                ${allowEdit ? `<button class="btn-icon edit" onclick="editYear('${escapeStr(branchName)}', '${escapeStr(year)}')" aria-label="Edit">${iconEdit}</button>` : ''}
-                ${allowDelete ? `<button class="btn-icon" onclick="deleteYear('${escapeStr(branchName)}', '${escapeStr(year)}')" aria-label="Delete">${iconDelete}</button>` : ''}
+                ${allowEdit ? `<button class="btn-icon edit" onclick="editYear('${escapeJsAttr(branchName)}', '${escapeJsAttr(year)}')" aria-label="Edit">${iconEdit}</button>` : ''}
+                ${allowDelete ? `<button class="btn-icon" onclick="deleteYear('${escapeJsAttr(branchName)}', '${escapeJsAttr(year)}')" aria-label="Delete">${iconDelete}</button>` : ''}
               </div>
             </div>
             <div class="year-body">
@@ -1002,10 +1604,10 @@ function buildAdminSection() {
                 return `
                 <div class="semester">
                   <div class="sem-head" onclick="toggleNode(this)">
-                    <span class="toggler">${iconToggle}</span> ${sem}
+                    <span class="toggler">${iconToggle}</span> ${escapeHtml(sem)}
                     <div class="action-bar" onclick="event.stopPropagation()">
-                      ${allowEdit ? `<button class="btn-icon edit" onclick="editSemester('${escapeStr(branchName)}', '${escapeStr(year)}', '${escapeStr(sem)}')" aria-label="Edit">${iconEdit}</button>` : ''}
-                      ${allowDelete ? `<button class="btn-icon" onclick="deleteSemester('${escapeStr(branchName)}', '${escapeStr(year)}', '${escapeStr(sem)}')" aria-label="Delete">${iconDelete}</button>` : ''}
+                      ${allowEdit ? `<button class="btn-icon edit" onclick="editSemester('${escapeJsAttr(branchName)}', '${escapeJsAttr(year)}', '${escapeJsAttr(sem)}')" aria-label="Edit">${iconEdit}</button>` : ''}
+                      ${allowDelete ? `<button class="btn-icon" onclick="deleteSemester('${escapeJsAttr(branchName)}', '${escapeJsAttr(year)}', '${escapeJsAttr(sem)}')" aria-label="Delete">${iconDelete}</button>` : ''}
                     </div>
                   </div>
                   <div class="sem-body">
@@ -1017,12 +1619,12 @@ function buildAdminSection() {
                       const sizeText = isPdf ? getPdfSizeText(link) : '';
                       return `
                       <div style="display:flex; align-items:center; gap:8px; margin-bottom:8px;">
-                        <a class="subject" href="javascript:void(0)" onclick="handleAdminSubjectClick(event, '${escapeStr(branchName)}', '${escapeStr(year)}', '${escapeStr(sem)}', '${escapeStr(subject)}')" style="margin:0; flex:1;" title="Click to view securely">
-                          ${subject}
-                          ${isPdf ? `<span class="badge-pdf">PDF</span>${sizeText ? `<span class="badge-size">${sizeText}</span>` : ''}` : '<span class="badge-drive">Link</span>'}
+                        <a class="subject" href="javascript:void(0)" onclick="handleAdminSubjectClick(event, '${escapeJsAttr(branchName)}', '${escapeJsAttr(year)}', '${escapeJsAttr(sem)}', '${escapeJsAttr(subject)}')" style="margin:0; flex:1;" title="Click to view securely">
+                          ${escapeHtml(subject)}
+                          ${isPdf ? `<span class="badge-pdf">PDF</span>${sizeText ? `<span class="badge-size">${escapeHtml(sizeText)}</span>` : ''}` : '<span class="badge-drive">Link</span>'}
                         </a>
-                        ${allowEdit ? `<button class="btn-icon edit" onclick="openEditSubjectModal('${escapeStr(branchName)}', '${escapeStr(year)}', '${escapeStr(sem)}', '${escapeStr(subject)}')" aria-label="Edit" title="Edit">${iconEdit}</button>` : ''}
-                        ${allowDelete ? `<button class="btn-icon" onclick="deleteSubject('${escapeStr(branchName)}', '${escapeStr(year)}', '${escapeStr(sem)}', '${escapeStr(subject)}')" aria-label="Delete" title="Delete">${iconDelete}</button>` : ''}
+                        ${allowEdit ? `<button class="btn-icon edit" onclick="openEditSubjectModal('${escapeJsAttr(branchName)}', '${escapeJsAttr(year)}', '${escapeJsAttr(sem)}', '${escapeJsAttr(subject)}')" aria-label="Edit" title="Edit">${iconEdit}</button>` : ''}
+                        ${allowDelete ? `<button class="btn-icon" onclick="deleteSubject('${escapeJsAttr(branchName)}', '${escapeJsAttr(year)}', '${escapeJsAttr(sem)}', '${escapeJsAttr(subject)}')" aria-label="Delete" title="Delete">${iconDelete}</button>` : ''}
                       </div>
                     `;
                     }).join('')}
@@ -1044,7 +1646,7 @@ function buildAdminSection() {
                           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:16px;height:16px;"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
                           <span id="fileLabel-${uniqueId}">Or Upload PDF File</span>
                         </label>
-                        <button class="btn primary" id="addBtn-${uniqueId}" onclick="addSubjectWithMedia('${escapeStr(branchName)}', '${escapeStr(year)}', '${escapeStr(sem)}', '${uniqueId}')">
+                        <button class="btn primary" id="addBtn-${uniqueId}" onclick="addSubjectWithMedia('${escapeJsAttr(branchName)}', '${escapeJsAttr(year)}', '${escapeJsAttr(sem)}', '${uniqueId}')">
                           ${iconAdd} Add Subject
                         </button>
                       </div>
@@ -1062,7 +1664,7 @@ function buildAdminSection() {
               ${allowEdit ? `
               <div class="admin-add-row">
                 <input type="text" class="input" id="semInput-${safeId(`${branchName}-${year}`)}" placeholder="Enter semester (e.g. semester 3)">
-                <button class="btn primary" onclick="addSemester('${escapeStr(branchName)}', '${escapeStr(year)}')">${iconAdd} Add Sem</button>
+                <button class="btn primary" onclick="addSemester('${escapeJsAttr(branchName)}', '${escapeJsAttr(year)}')">${iconAdd} Add Sem</button>
               </div>
               ` : ''}
               </div>
@@ -1072,7 +1674,7 @@ function buildAdminSection() {
         ${allowEdit ? `
         <div class="admin-add-row">
           <input type="number" class="input" id="yearInput-${safeId(branchName)}" placeholder="Enter year (e.g. 2025)">
-          <button class="btn primary" onclick="addYear('${escapeStr(branchName)}')">${iconAdd} Add Year</button>
+          <button class="btn primary" onclick="addYear('${escapeJsAttr(branchName)}')">${iconAdd} Add Year</button>
         </div>
         ` : ''}
         </div>
@@ -1101,7 +1703,7 @@ function buildAdminSection() {
 
 // Helpers
 function escapeStr(str) {
-  return (str || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+  return String(str ?? '').replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/\r/g, '\\r').replace(/\n/g, '\\n');
 }
 
 function safeId(str) {
@@ -1131,11 +1733,9 @@ function getPdfSizeText(link) {
     const bytes = Math.round((base64Part.length * 3) / 4);
     return formatFileSize(bytes);
   }
-  if (link.startsWith('rtdb-pdf://')) {
-    const match = link.match(/[?&]size=(\d+)/);
-    if (match && match[1]) {
-      return formatFileSize(parseInt(match[1], 10));
-    }
+  const match = link.match(/[?&]size=(\d+)/);
+  if (match && match[1]) {
+    return formatFileSize(parseInt(match[1], 10));
   }
   return '';
 }
@@ -1218,7 +1818,7 @@ function handleFileSelect(uniqueId, fileInput) {
   }
 }
 
-// Generate lightweight preview images of first 4 pages at upload time for instant opening
+// Generate lightweight preview images of first 4 pages concurrently at upload time
 async function generatePreviewPages(file) {
   if (!window.pdfjsLib) return null;
   try {
@@ -1226,16 +1826,21 @@ async function generatePreviewPages(file) {
     const pdf = await pdfjsLib.getDocument({ data: new Uint8Array(arrayBuf) }).promise;
     const totalPages = pdf.numPages;
     const previewCount = Math.min(4, totalPages);
-    const pages = [];
-    for (let i = 1; i <= previewCount; i++) {
+    const pageNums = Array.from({ length: previewCount }, (_, idx) => idx + 1);
+    const pages = await Promise.all(pageNums.map(async (i) => {
       const page = await pdf.getPage(i);
-      const viewport = page.getViewport({ scale: 1.2 });
+      const viewport = page.getViewport({ scale: 0.9 });
       const canvas = document.createElement('canvas');
       canvas.width = viewport.width;
       canvas.height = viewport.height;
-      await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
-      pages.push(canvas.toDataURL('image/jpeg', 0.78));
-    }
+      const ctx = canvas.getContext('2d', { alpha: false });
+      ctx.fillStyle = '#ffffff';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      await page.render({ canvasContext: ctx, viewport }).promise;
+      if (typeof page.cleanup === 'function') page.cleanup();
+      return canvas.toDataURL('image/jpeg', 0.72);
+    }));
+    if (typeof pdf.destroy === 'function') pdf.destroy().catch(() => {});
     return { totalPages, pages };
   } catch (e) {
     console.warn('Preview generation skipped:', e);
@@ -1243,33 +1848,186 @@ async function generatePreviewPages(file) {
   }
 }
 
-// Smart PDF Uploader supporting up to 100 MB via chunked Realtime Database
+// ── Cloudflare R2 Storage Integration (10 GB Free, $0 Egress) ──
+function getR2Config() {
+  if (adminConfig && adminConfig.r2 && adminConfig.r2.workerUrl && adminConfig.r2.apiToken) {
+    return {
+      workerUrl: String(adminConfig.r2.workerUrl).replace(/\/+$/, ''),
+      apiToken: String(adminConfig.r2.apiToken)
+    };
+  }
+  try {
+    const raw = localStorage.getItem('pyqR2Config');
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && parsed.workerUrl && parsed.apiToken) {
+        return {
+          workerUrl: String(parsed.workerUrl).replace(/\/+$/, ''),
+          apiToken: String(parsed.apiToken)
+        };
+      }
+    }
+  } catch (e) {}
+  return null;
+}
+
+function loadR2ConfigUI() {
+  const urlEl = document.getElementById('r2WorkerUrl');
+  const tokEl = document.getElementById('r2ApiToken');
+  const badge = document.getElementById('r2StatusBadge');
+  const cfg = getR2Config();
+  if (cfg) {
+    if (urlEl && !urlEl.value) urlEl.value = cfg.workerUrl;
+    if (tokEl && !tokEl.value) tokEl.value = cfg.apiToken;
+    if (badge) {
+      badge.textContent = 'Cloudflare R2 Active (10 GB Free)';
+      badge.className = 'role-badge super';
+    }
+  } else if (badge) {
+    badge.textContent = 'Using Firebase RTDB (Fallback)';
+    badge.className = 'role-badge';
+  }
+}
+
+async function saveR2Settings() {
+  if (!isSuperAdmin) {
+    await showModal('Access Denied', 'Only Main Super Admin can update R2 storage settings.', false);
+    return;
+  }
+  const urlEl = document.getElementById('r2WorkerUrl');
+  const tokEl = document.getElementById('r2ApiToken');
+  const workerUrl = urlEl ? urlEl.value.trim().replace(/\/+$/, '') : '';
+  const apiToken = tokEl ? tokEl.value.trim() : '';
+
+  if (workerUrl && !/^https:\/\/[a-z0-9.-]+/i.test(workerUrl)) {
+    await showModal('Invalid URL', 'R2 Worker URL must start with https://', false);
+    return;
+  }
+  if (workerUrl && !apiToken) {
+    await showModal('Missing Token', 'Please enter your R2 Worker API_TOKEN.', false);
+    return;
+  }
+
+  const r2Obj = (workerUrl && apiToken) ? { workerUrl, apiToken } : null;
+  try {
+    if (r2Obj) {
+      localStorage.setItem('pyqR2Config', JSON.stringify(r2Obj));
+    } else {
+      localStorage.removeItem('pyqR2Config');
+    }
+  } catch (e) {}
+
+  if (window.firebase && firebase.database) {
+    try {
+      await firebase.database().ref('adminConfig/r2').set(r2Obj);
+      if (adminConfig) adminConfig.r2 = r2Obj;
+    } catch (e) {
+      console.warn('Could not sync R2 config to Firebase:', e);
+    }
+  }
+  loadR2ConfigUI();
+  await showModal('Saved', r2Obj ? 'Cloudflare R2 active! Naye PDFs ab R2 me upload honge.' : 'R2 disabled — Firebase RTDB fallback active.', false);
+}
+
+function uploadToR2(file, cfg, onProgress, onStatus) {
+  return new Promise((resolve, reject) => {
+    if (onStatus) onStatus('Uploading to Cloudflare R2...');
+    const formData = new FormData();
+    formData.append('file', file, file.name);
+
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', `${cfg.workerUrl}/upload`, true);
+    xhr.setRequestHeader('Authorization', `Bearer ${cfg.apiToken}`);
+
+    xhr.upload.onprogress = (evt) => {
+      if (evt.lengthComputable && onProgress) {
+        onProgress(Math.round((evt.loaded / evt.total) * 100));
+      }
+    };
+    xhr.onload = () => {
+      try {
+        const res = JSON.parse(xhr.responseText || '{}');
+        if (xhr.status >= 200 && xhr.status < 300 && res.success && res.url) {
+          const sep = res.url.includes('?') ? '&' : '?';
+          resolve(`${res.url}${sep}size=${file.size}`);
+        } else {
+          reject(new Error(res.error || `R2 upload failed (HTTP ${xhr.status})`));
+        }
+      } catch (e) {
+        reject(new Error(`Invalid R2 response (HTTP ${xhr.status})`));
+      }
+    };
+    xhr.onerror = () => reject(new Error('Network error uploading to Cloudflare R2'));
+    xhr.send(formData);
+  });
+}
+
+// Shared helper to upload a PDF and show live % on both progressBar and button
+async function runUploadWithProgress(file, progressWrap, progressBar, btn) {
+  let latestPct = 0;
+  let latestStatus = 'Uploading';
+  const renderProgress = () => {
+    if (progressBar) {
+      progressBar.style.width = latestPct + '%';
+      progressBar.textContent = latestPct + '%';
+    }
+    if (btn) {
+      btn.textContent = `${latestStatus} (${latestPct}%)`;
+    }
+  };
+  if (progressWrap) progressWrap.style.display = 'block';
+  renderProgress();
+
+  const url = await uploadPdfSmart(
+    file,
+    (pct) => { latestPct = Math.max(0, Math.min(100, Math.round(pct))); renderProgress(); },
+    (statusText) => { latestStatus = statusText || 'Uploading'; renderProgress(); }
+  );
+  latestPct = 100;
+  latestStatus = 'Uploaded';
+  renderProgress();
+  return url;
+}
+
+// Smart PDF Uploader: uses Cloudflare R2 when configured, otherwise parallel chunked Firebase Realtime DB
 async function uploadPdfSmart(file, onProgress, onStatus) {
   if (file.size > MAX_PDF_SIZE_BYTES) {
     throw new Error(`File size (${formatFileSize(file.size)}) 100 MB limit se badi hai.`);
   }
 
-  if (onStatus) onStatus('Reading PDF...');
-  const dataUrl = await fileToDataUrl(file, (pct) => {
-    if (onProgress) onProgress(Math.round(pct * 0.2));
-  });
+  // Prefer Cloudflare R2 if configured (10 GB free, $0 egress, fast CDN)
+  const r2Cfg = getR2Config();
+  if (r2Cfg) {
+    return await uploadToR2(file, r2Cfg, onProgress, onStatus);
+  }
+
+  if (onStatus) onStatus('Preparing PDF');
+  const isSmall = file.size <= 800 * 1024 || !window.firebase || !firebase.database;
+
+  // Read file & generate preview concurrently to save time
+  const [dataUrl, preview] = await Promise.all([
+    fileToDataUrl(file, (pct) => {
+      if (onProgress) onProgress(Math.round(pct * (isSmall ? 0.95 : 0.2)));
+    }),
+    isSmall ? Promise.resolve(null) : generatePreviewPages(file)
+  ]);
 
   // For small PDFs (< 800 KB), store directly as Data URL
-  if (file.size <= 800 * 1024 || !window.firebase || !firebase.database) {
+  if (isSmall) {
     if (onProgress) onProgress(100);
     return dataUrl;
   }
 
-  // For larger PDFs (up to 100 MB), upload in 4 MB chunks to Realtime DB 'pdfChunks'
+  // Upload in 1 MB chunks with 5x parallel concurrency for much faster speed & smooth % updates
   const fileId = 'pdf_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
-  const chunkSize = 4 * 1024 * 1024; // 4 MB base64 chunks
+  const chunkSize = 1024 * 1024; // 1 MB base64 chunks
   const totalChunks = Math.ceil(dataUrl.length / chunkSize);
-
   const chunksRef = firebase.database().ref(`pdfChunks/${fileId}`);
-  if (onStatus) onStatus('Creating fast preview...');
-  const preview = await generatePreviewPages(file);
 
-  await chunksRef.child('meta').set({
+  if (onStatus) onStatus('Uploading');
+  if (onProgress) onProgress(20);
+
+  const metaPromise = chunksRef.child('meta').set({
     name: file.name,
     size: file.size,
     totalChunks: totalChunks,
@@ -1277,19 +2035,30 @@ async function uploadPdfSmart(file, onProgress, onStatus) {
     createdAt: Date.now()
   });
 
-  if (preview && preview.pages && preview.pages.length > 0) {
-    await chunksRef.child('preview').set(preview);
-  }
+  const previewPromise = (preview && preview.pages && preview.pages.length > 0)
+    ? chunksRef.child('preview').set(preview)
+    : Promise.resolve();
 
-  for (let i = 0; i < totalChunks; i++) {
-    const chunk = dataUrl.slice(i * chunkSize, (i + 1) * chunkSize);
-    if (onStatus) onStatus(`Uploading (${i + 1}/${totalChunks})...`);
-    await chunksRef.child(`chunks/${i}`).set(chunk);
-    if (onProgress) {
-      const uploadPct = 20 + Math.round(((i + 1) / totalChunks) * 80);
-      onProgress(uploadPct);
+  let completedChunks = 0;
+  const CONCURRENCY = 5;
+  let nextIdx = 0;
+
+  async function uploadWorker() {
+    while (nextIdx < totalChunks) {
+      const i = nextIdx++;
+      const chunk = dataUrl.slice(i * chunkSize, (i + 1) * chunkSize);
+      await chunksRef.child(`chunks/${i}`).set(chunk);
+      completedChunks++;
+      if (onProgress) {
+        const uploadPct = 20 + Math.round((completedChunks / totalChunks) * 80);
+        onProgress(uploadPct);
+      }
+      if (onStatus) onStatus(`Uploading ${completedChunks}/${totalChunks}`);
     }
   }
+
+  const workers = Array.from({ length: Math.min(CONCURRENCY, totalChunks) }, () => uploadWorker());
+  await Promise.all([metaPromise, previewPromise, ...workers]);
 
   return `rtdb-pdf://${fileId}?size=${file.size}`;
 }
@@ -1378,6 +2147,10 @@ function closePdfViewer() {
 
 // Open In-Website Viewer for any subject
 async function openPdfViewer(title, link) {
+  if (!isSafeUrl(link)) {
+    showProtectionToast('Invalid or unsafe document link blocked.');
+    return;
+  }
   const modal = document.getElementById('pdfViewerModal');
   const titleEl = document.getElementById('pdfViewerTitle');
   const spinner = document.getElementById('pdfLoadingSpinner');
@@ -1422,87 +2195,130 @@ async function openPdfViewer(title, link) {
       if (link.startsWith('rtdb-pdf://')) {
         const fileId = link.replace('rtdb-pdf://', '').split('?')[0];
 
-        try {
-          const previewSnap = await firebase.database().ref(`pdfChunks/${fileId}/preview`).once('value');
-          const preview = previewSnap.val();
-          if (preview && preview.pages && preview.pages.length > 0 && sessionId === pdfRenderSession) {
-            previewShownCount = preview.pages.length;
-            totalPdfPages = preview.totalPages || previewShownCount;
-            const totalEl = document.getElementById('pdfTotalPages');
-            const curEl = document.getElementById('pdfCurrentPage');
-            if (totalEl) totalEl.textContent = totalPdfPages;
-            if (curEl) curEl.textContent = 1;
+        // Step A: Check document cache first to avoid re-downloading
+        if (pdfDocCache.has(fileId)) {
+          currentPdfDoc = pdfDocCache.get(fileId);
+          if (spinnerText) spinnerText.textContent = 'Opening cached document...';
+        } else {
+          // Step B: Instantly load first 4 preview pages if available (< 0.5 sec)
+          try {
+            const previewSnap = await firebase.database().ref(`pdfChunks/${fileId}/preview`).once('value');
+            const preview = previewSnap.val();
+            if (preview && preview.pages && preview.pages.length > 0 && sessionId === pdfRenderSession) {
+              previewShownCount = preview.pages.length;
+              totalPdfPages = preview.totalPages || previewShownCount;
+              const totalEl = document.getElementById('pdfTotalPages');
+              const curEl = document.getElementById('pdfCurrentPage');
+              if (totalEl) totalEl.textContent = totalPdfPages;
+              if (curEl) curEl.textContent = 1;
 
-            if (spinner) spinner.style.display = 'none';
-            if (canvasContainer) {
-              canvasContainer.style.display = 'flex';
-              canvasContainer.innerHTML = '';
-              preview.pages.forEach((imgUrl, idx) => {
-                const pageCard = document.createElement('div');
-                pageCard.className = 'pdf-page-card';
-                pageCard.id = `pdf-page-${idx + 1}`;
-                pageCard.dataset.pageNum = String(idx + 1);
-                pageCard.dataset.rendered = 'preview';
-                pageCard.innerHTML = `<img src="${imgUrl}" style="display:block;width:100%;max-width:720px;height:auto;pointer-events:none;" alt="Page ${idx + 1}"><div class="pdf-shield-overlay" title="Protected Document"></div>`;
-                canvasContainer.appendChild(pageCard);
-              });
-              for (let p = previewShownCount + 1; p <= totalPdfPages; p++) {
-                const pageCard = document.createElement('div');
-                pageCard.className = 'pdf-page-card is-placeholder';
-                pageCard.id = `pdf-page-${p}`;
-                pageCard.dataset.pageNum = String(p);
-                pageCard.innerHTML = `<div class="pdf-page-loading">Downloading remaining pages (${p} / ${totalPdfPages})...</div>`;
-                canvasContainer.appendChild(pageCard);
+              if (spinner) spinner.style.display = 'none';
+              if (canvasContainer) {
+                canvasContainer.style.display = 'flex';
+                canvasContainer.innerHTML = '';
+                preview.pages.forEach((imgUrl, idx) => {
+                  if (!isSafeImageUrl(imgUrl)) return;
+                  const pageCard = document.createElement('div');
+                  pageCard.className = 'pdf-page-card';
+                  pageCard.id = `pdf-page-${idx + 1}`;
+                  pageCard.dataset.pageNum = String(idx + 1);
+                  pageCard.dataset.rendered = 'preview';
+                  pageCard.innerHTML = `<img src="${escapeHtml(imgUrl)}" style="display:block;width:100%;max-width:720px;height:auto;pointer-events:none;" alt="Page ${idx + 1}"><div class="pdf-shield-overlay" title="Protected Document"></div>`;
+                  canvasContainer.appendChild(pageCard);
+                });
+                for (let p = previewShownCount + 1; p <= totalPdfPages; p++) {
+                  const pageCard = document.createElement('div');
+                  pageCard.className = 'pdf-page-card is-placeholder';
+                  pageCard.id = `pdf-page-${p}`;
+                  pageCard.dataset.pageNum = String(p);
+                  pageCard.innerHTML = `<div class="pdf-page-loading">Downloading remaining pages (${p} / ${totalPdfPages})...</div>`;
+                  canvasContainer.appendChild(pageCard);
+                }
               }
             }
+          } catch (prevErr) {
+            console.warn('Preview fetch skipped:', prevErr);
           }
-        } catch (prevErr) {
-          console.warn('Preview fetch skipped:', prevErr);
+
+          // Step C: Download full chunks in parallel in the background
+          const metaSnap = await firebase.database().ref(`pdfChunks/${fileId}/meta`).once('value');
+          if (sessionId !== pdfRenderSession) return;
+          const meta = metaSnap.val();
+          if (meta && meta.totalChunks) {
+            let loadedChunks = 0;
+            const chunkPromises = [];
+            for (let i = 0; i < meta.totalChunks; i++) {
+              chunkPromises.push(
+                firebase.database().ref(`pdfChunks/${fileId}/chunks/${i}`).once('value').then(s => {
+                  loadedChunks++;
+                  if (spinnerText && previewShownCount === 0) {
+                    spinnerText.textContent = `Loading PDF (${loadedChunks}/${meta.totalChunks})...`;
+                  }
+                  return s.val() || '';
+                })
+              );
+            }
+            const parts = await Promise.all(chunkPromises);
+            resolvedLink = parts.join('');
+          } else {
+            const snap = await firebase.database().ref(`pdfChunks/${fileId}/chunks`).once('value');
+            const chunksVal = snap.val();
+            if (!chunksVal) throw new Error('PDF data not found in database.');
+            const ordered = Array.isArray(chunksVal)
+              ? chunksVal
+              : Object.keys(chunksVal).sort((a, b) => Number(a) - Number(b)).map(k => chunksVal[k]);
+            resolvedLink = ordered.join('');
+          }
         }
 
-        const metaSnap = await firebase.database().ref(`pdfChunks/${fileId}/meta`).once('value');
         if (sessionId !== pdfRenderSession) return;
-        const meta = metaSnap.val();
-        if (meta && meta.totalChunks) {
-          let loadedChunks = 0;
-          const chunkPromises = [];
-          for (let i = 0; i < meta.totalChunks; i++) {
-            chunkPromises.push(
-              firebase.database().ref(`pdfChunks/${fileId}/chunks/${i}`).once('value').then(s => {
-                loadedChunks++;
-                if (spinnerText && previewShownCount === 0) {
-                  spinnerText.textContent = `Loading PDF (${loadedChunks}/${meta.totalChunks})...`;
-                }
-                return s.val() || '';
-              })
-            );
+        if (spinnerText && previewShownCount === 0) spinnerText.textContent = 'Opening pages...';
+
+        if (!currentPdfDoc || !pdfDocCache.has(fileId)) {
+          let docInit = null;
+          if (resolvedLink.startsWith('data:application/pdf')) {
+            const res = await fetch(resolvedLink);
+            const buf = await res.arrayBuffer();
+            docInit = { data: new Uint8Array(buf) };
+          } else {
+            docInit = { data: new Uint8Array(await (await fetch(resolvedLink)).arrayBuffer()) };
           }
-          const parts = await Promise.all(chunkPromises);
-          resolvedLink = parts.join('');
+          const loadingTask = pdfjsLib.getDocument(docInit);
+          currentPdfDoc = await loadingTask.promise;
+          if (sessionId !== pdfRenderSession) return;
+          pdfDocCache.set(fileId, currentPdfDoc);
+        }
+      } else {
+        // Direct .pdf URL or Firebase Storage URL — use HTTP range requests for fast first-page streaming
+        const cacheKey = resolvedLink;
+        if (pdfDocCache.has(cacheKey)) {
+          currentPdfDoc = pdfDocCache.get(cacheKey);
+          if (spinnerText) spinnerText.textContent = 'Opening cached document...';
         } else {
-          const snap = await firebase.database().ref(`pdfChunks/${fileId}/chunks`).once('value');
-          const chunksVal = snap.val();
-          if (!chunksVal) throw new Error('PDF data not found in database.');
-          const ordered = Array.isArray(chunksVal)
-            ? chunksVal
-            : Object.keys(chunksVal).sort((a, b) => Number(a) - Number(b)).map(k => chunksVal[k]);
-          resolvedLink = ordered.join('');
+          if (spinnerText) spinnerText.textContent = 'Connecting to document server...';
+          const loadingTask = pdfjsLib.getDocument({
+            url: resolvedLink,
+            rangeChunkSize: 65536,     // 64 KB chunks — allows page-by-page streaming
+            disableAutoFetch: false,   // let PDF.js prefetch upcoming pages
+            disableStream: false       // enable streaming transport
+          });
+          // Show download progress
+          loadingTask.onProgress = ({ loaded, total }) => {
+            if (spinnerText && sessionId === pdfRenderSession) {
+              if (total) {
+                const pct = Math.round((loaded / total) * 100);
+                spinnerText.textContent = `Downloading PDF... ${pct}%`;
+              } else {
+                spinnerText.textContent = `Downloading PDF... ${Math.round(loaded / 1024)} KB`;
+              }
+            }
+          };
+          currentPdfDoc = await loadingTask.promise;
+          if (sessionId !== pdfRenderSession) return;
+          pdfDocCache.set(cacheKey, currentPdfDoc);
         }
       }
 
-      if (sessionId !== pdfRenderSession) return;
-      if (spinnerText && previewShownCount === 0) spinnerText.textContent = 'Opening pages...';
-
-      let docInit = null;
-      if (resolvedLink.startsWith('data:application/pdf')) {
-        const res = await fetch(resolvedLink);
-        const buf = await res.arrayBuffer();
-        docInit = { data: new Uint8Array(buf) };
-      } else {
-        docInit = { url: resolvedLink };
-      }
-
-      currentPdfDoc = await pdfjsLib.getDocument(docInit).promise;
       if (sessionId !== pdfRenderSession) return;
       totalPdfPages = currentPdfDoc.numPages;
       const totalEl = document.getElementById('pdfTotalPages');
@@ -1520,7 +2336,7 @@ async function openPdfViewer(title, link) {
         if (spinner) spinner.style.display = 'none';
         if (canvasContainer) {
           canvasContainer.style.display = 'flex';
-          canvasContainer.innerHTML = `<div class="pdf-page-card is-placeholder"><div class="pdf-page-loading" style="color:#ef4444;">Failed to load PDF: ${err.message}</div></div>`;
+          canvasContainer.innerHTML = `<div class="pdf-page-card is-placeholder"><div class="pdf-page-loading" style="color:#ef4444;">Failed to load PDF: ${escapeHtml(err.message)}</div></div>`;
         }
       } else {
         renderEmbeddedDriveOrWeb(link);
@@ -1544,6 +2360,12 @@ function renderEmbeddedDriveOrWeb(link) {
   if (zoomControls) zoomControls.style.display = 'none';
   if (canvasContainer) canvasContainer.style.display = 'none';
 
+  if (!isSafeUrl(link) || link.startsWith('rtdb-pdf://') || link.startsWith('data:')) {
+    if (spinner) spinner.style.display = 'none';
+    showProtectionToast('Unsafe or unsupported embed URL blocked.');
+    return;
+  }
+
   let embedUrl = link;
   const driveMatch = link.match(/\/file\/d\/([a-zA-Z0-9_-]+)/);
   if (driveMatch && driveMatch[1]) {
@@ -1562,9 +2384,22 @@ function renderEmbeddedDriveOrWeb(link) {
 // Progressive rendering session counter (cancels stale background renders on zoom/close)
 let pdfRenderSession = 0;
 
+// Cache opened PDF documents to avoid re-downloading on second open of same PDF
+const pdfDocCache = new Map();
+
 // Sort semesters in natural serial order (Semester 1, Semester 2, ..., Semester 10)
 function sortSemesters(keys) {
   return [...keys].sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }));
+}
+
+// Sort years/batches newest first (e.g. 2025-29, 2024-28, 2023)
+function sortYears(keys) {
+  return [...keys].sort((a, b) => {
+    const numA = parseInt((String(a).match(/\d+/) || ['0'])[0], 10);
+    const numB = parseInt((String(b).match(/\d+/) || ['0'])[0], 10);
+    if (numB !== numA) return numB - numA;
+    return String(b).localeCompare(String(a), undefined, { numeric: true, sensitivity: 'base' });
+  });
 }
 
 // Render a single PDF page into its placeholder card
@@ -1606,7 +2441,7 @@ async function renderSinglePdfPage(pdfDoc, pageNum, pageCard, sessionId) {
   }
 }
 
-// Progressive Render: opens first 4 pages immediately, loads remaining pages in background
+// Progressive Render: opens first 4 pages immediately (concurrently), loads remaining pages in background
 async function renderAllPdfPages(existingPreviewCount = 0) {
   const container = document.getElementById('pdfCanvasContainer');
   if (!container || !currentPdfDoc) return;
@@ -1615,6 +2450,7 @@ async function renderAllPdfPages(existingPreviewCount = 0) {
   const total = currentPdfDoc.numPages;
   const viewerBody = document.getElementById('pdfViewerBody');
 
+  // Wider rootMargin so pages start rendering before user scrolls to them
   const observer = ('IntersectionObserver' in window) ? new IntersectionObserver((entries) => {
     entries.forEach(entry => {
       if (entry.isIntersecting && sessionId === pdfRenderSession) {
@@ -1622,7 +2458,7 @@ async function renderAllPdfPages(existingPreviewCount = 0) {
         if (pNum) renderSinglePdfPage(currentPdfDoc, pNum, entry.target, sessionId);
       }
     });
-  }, { root: viewerBody, rootMargin: '400px 0px' }) : null;
+  }, { root: viewerBody, rootMargin: '600px 0px' }) : null;
 
   let cards = [];
   if (existingPreviewCount > 0 && container.children.length === total) {
@@ -1642,25 +2478,30 @@ async function renderAllPdfPages(existingPreviewCount = 0) {
     }
   }
 
+  // Render first 4 pages CONCURRENTLY (not sequentially) for instant first view
   const initialCount = existingPreviewCount > 0 ? existingPreviewCount : Math.min(4, total);
   if (existingPreviewCount === 0) {
+    const firstPagePromises = [];
     for (let i = 1; i <= initialCount; i++) {
       if (sessionId !== pdfRenderSession) return;
-      await renderSinglePdfPage(currentPdfDoc, i, cards[i - 1], sessionId);
+      firstPagePromises.push(renderSinglePdfPage(currentPdfDoc, i, cards[i - 1], sessionId));
     }
+    await Promise.all(firstPagePromises);
   }
 
+  // Load remaining pages progressively in the background without blocking UI
   (async function loadRest() {
     const startIdx = existingPreviewCount > 0 ? existingPreviewCount + 1 : initialCount + 1;
     for (let i = startIdx; i <= total; i++) {
       if (sessionId !== pdfRenderSession) return;
       await renderSinglePdfPage(currentPdfDoc, i, cards[i - 1], sessionId);
-      await new Promise(r => setTimeout(r, 15));
+      await new Promise(r => setTimeout(r, 10));
     }
+    // Upgrade preview images 1..existingPreviewCount to crisp PDF.js canvases silently
     for (let i = 1; i <= existingPreviewCount; i++) {
       if (sessionId !== pdfRenderSession) return;
       await renderSinglePdfPage(currentPdfDoc, i, cards[i - 1], sessionId);
-      await new Promise(r => setTimeout(r, 15));
+      await new Promise(r => setTimeout(r, 10));
     }
   })();
 }
@@ -1775,6 +2616,10 @@ async function addSubjectWithMedia(branch, year, sem, uniqueId) {
     await showModal('Missing Media', 'Please provide either a Drive/Web Link OR choose a PDF file to upload.', false);
     return;
   }
+  if (link && !file && !isSafeUrl(link)) {
+    await showModal('Invalid Link', 'Only valid http:// or https:// links are allowed.', false);
+    return;
+  }
 
   if (data[currentSection][branch][year][sem][subject]) {
     await showModal('Already Exists', `Subject "${subject}" already exists in this semester.`, false);
@@ -1791,16 +2636,9 @@ async function addSubjectWithMedia(branch, year, sem, uniqueId) {
     }
 
     addBtn.disabled = true;
-    addBtn.textContent = 'Uploading...';
-    if (progressWrap) progressWrap.style.display = 'block';
 
     try {
-      finalUrl = await uploadPdfSmart(
-        file,
-        (pct) => { if (progressBar) progressBar.style.width = pct + '%'; },
-        (statusText) => { addBtn.textContent = statusText; }
-      );
-      if (progressBar) progressBar.style.width = '100%';
+      finalUrl = await runUploadWithProgress(file, progressWrap, progressBar, addBtn);
     } catch (readErr) {
       addBtn.disabled = false;
       addBtn.innerHTML = `${iconAdd} Add Subject`;
@@ -1932,17 +2770,10 @@ async function handleSubjectModalSave() {
     }
 
     saveBtn.disabled = true;
-    saveBtn.textContent = 'Uploading...';
-    if (progressWrap) progressWrap.style.display = 'block';
 
     try {
       const oldUrl = targetObj[oldKey];
-      finalLink = await uploadPdfSmart(
-        file,
-        (pct) => { if (progressBar) progressBar.style.width = pct + '%'; },
-        (statusText) => { saveBtn.textContent = statusText; }
-      );
-      if (progressBar) progressBar.style.width = '100%';
+      finalLink = await runUploadWithProgress(file, progressWrap, progressBar, saveBtn);
       await cleanupRtdbPdfIfNeeded(oldUrl);
     } catch (readErr) {
       saveBtn.disabled = false;
@@ -2111,6 +2942,223 @@ function exportData() {
   a.download = 'pyq-data.json';
   a.click();
   URL.revokeObjectURL(url);
+  // Also trigger auto-backup
+  try { autoBackupToLocalStorage(); } catch (e) { console.warn('Auto-backup after export failed:', e); }
+}
+
+// ── Backup System ──
+
+async function createFullBackup() {
+  if (!isSuperAdmin) {
+    await showModal('Access Denied', 'Only Main Super Admin can create full backups.', false);
+    return;
+  }
+  const btn = document.querySelector('#backupRow button');
+  const origText = btn ? btn.textContent : '';
+  if (btn) { btn.disabled = true; btn.textContent = 'Creating Backup...'; }
+  try {
+    const backup = {
+      _backupMeta: {
+        version: 1,
+        timestamp: Date.now(),
+        date: new Date().toISOString(),
+        createdBy: currentUser ? currentUser.email : 'unknown'
+      },
+      pyqData: data || {}
+    };
+    // Fetch pdfChunks metadata (keys only, not actual chunk data)
+    if (window.firebase && firebase.database) {
+      try {
+        const pdfSnap = await firebase.database().ref('pdfChunks').once('value');
+        const pdfVal = pdfSnap.val();
+        if (pdfVal) {
+          const meta = {};
+          Object.keys(pdfVal).forEach(function(key) {
+            const entry = pdfVal[key];
+            meta[key] = {
+              totalChunks: entry ? Object.keys(entry).length : 0,
+              keys: entry ? Object.keys(entry) : []
+            };
+          });
+          backup.pdfChunksMeta = meta;
+        }
+      } catch (pdfErr) {
+        console.warn('Could not fetch pdfChunks metadata:', pdfErr);
+      }
+      // Fetch adminConfig if super admin
+      try {
+        const configSnap = await firebase.database().ref('adminConfig').once('value');
+        if (configSnap.val()) backup.adminConfig = configSnap.val();
+      } catch (cfgErr) {
+        console.warn('Could not fetch adminConfig:', cfgErr);
+      }
+      // Fetch subAdmins
+      try {
+        const saSnap = await firebase.database().ref('subAdmins').once('value');
+        if (saSnap.val()) backup.subAdmins = saSnap.val();
+      } catch (saErr) {
+        console.warn('Could not fetch subAdmins:', saErr);
+      }
+    }
+    const dateStr = new Date().toISOString().slice(0, 10);
+    const dataStr = JSON.stringify(backup, null, 2);
+    const blob = new Blob([dataStr], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'pyq-backup-' + dateStr + '.json';
+    a.click();
+    URL.revokeObjectURL(url);
+    await showModal('Backup Complete', 'Full backup downloaded as pyq-backup-' + dateStr + '.json', false);
+  } catch (err) {
+    console.error('Full backup failed:', err);
+    await showModal('Backup Error', 'Backup failed: ' + (err.message || err), false);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = origText || 'Full Backup'; }
+  }
+}
+
+function autoBackupToLocalStorage() {
+  try {
+    var stored = localStorage.getItem('pyqAutoBackup');
+    var history = stored ? JSON.parse(stored) : { backups: [] };
+    if (!Array.isArray(history.backups)) history.backups = [];
+    var entry = {
+      timestamp: Date.now(),
+      date: new Date().toISOString(),
+      data: data || {}
+    };
+    history.backups.unshift(entry);
+    // Keep only last 3 backups
+    if (history.backups.length > 3) {
+      history.backups = history.backups.slice(0, 3);
+    }
+    localStorage.setItem('pyqAutoBackup', JSON.stringify(history));
+    // Update last backup time display
+    var el = document.getElementById('lastBackupTime');
+    if (el) el.textContent = 'Last auto-backup: ' + new Date().toLocaleTimeString();
+  } catch (e) {
+    console.warn('Auto-backup to localStorage failed:', e);
+  }
+}
+
+function showBackupHistory() {
+  try {
+    var stored = localStorage.getItem('pyqAutoBackup');
+    var history = stored ? JSON.parse(stored) : { backups: [] };
+    if (!Array.isArray(history.backups) || history.backups.length === 0) {
+      return '<p style="color:var(--muted); text-align:center; padding:16px;">No auto-backups found.</p>';
+    }
+    var html = '<div style="max-height:400px; overflow-y:auto;">';
+    history.backups.forEach(function(b, i) {
+      var d = new Date(b.timestamp);
+      var sizeKB = Math.round(JSON.stringify(b.data).length / 1024);
+      html += '<div style="display:flex; align-items:center; justify-content:space-between; padding:12px; border-bottom:1px solid var(--border); gap:12px;">';
+      html += '<div>';
+      html += '<strong>Backup #' + (i + 1) + '</strong><br>';
+      html += '<span style="font-size:12px; color:var(--muted);">' + escapeHtml(d.toLocaleString()) + ' &bull; ' + sizeKB + ' KB</span>';
+      html += '</div>';
+      html += '<div style="display:flex; gap:8px;">';
+      html += '<button class="btn" onclick="downloadAutoBackup(' + i + ')" style="font-size:12px; padding:4px 10px;">Download</button>';
+      html += '<button class="btn" onclick="restoreAutoBackup(' + i + ')" style="font-size:12px; padding:4px 10px; background:var(--warning,#f59e0b); color:#fff;">Restore</button>';
+      html += '</div>';
+      html += '</div>';
+    });
+    html += '</div>';
+    return html;
+  } catch (e) {
+    return '<p style="color:var(--danger,#ef4444); padding:16px;">Error reading backup history: ' + escapeHtml(String(e)) + '</p>';
+  }
+}
+
+async function showBackupHistoryModal() {
+  var content = showBackupHistory();
+  await showHtmlModal('Auto-Backup History', content);
+}
+
+function downloadAutoBackup(index) {
+  try {
+    var stored = localStorage.getItem('pyqAutoBackup');
+    var history = stored ? JSON.parse(stored) : { backups: [] };
+    if (!history.backups[index]) return;
+    var b = history.backups[index];
+    var backup = {
+      _backupMeta: {
+        version: 1,
+        timestamp: b.timestamp,
+        date: b.date,
+        source: 'auto-backup'
+      },
+      pyqData: b.data
+    };
+    var dataStr = JSON.stringify(backup, null, 2);
+    var blob = new Blob([dataStr], { type: 'application/json' });
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement('a');
+    a.href = url;
+    a.download = 'pyq-autobackup-' + new Date(b.timestamp).toISOString().slice(0, 10) + '.json';
+    a.click();
+    URL.revokeObjectURL(url);
+  } catch (e) {
+    console.error('Download auto-backup failed:', e);
+  }
+}
+
+async function restoreAutoBackup(index) {
+  try {
+    var stored = localStorage.getItem('pyqAutoBackup');
+    var history = stored ? JSON.parse(stored) : { backups: [] };
+    if (!history.backups[index]) return;
+    await restoreFromBackup({ _backupMeta: { source: 'auto-backup', timestamp: history.backups[index].timestamp }, pyqData: history.backups[index].data });
+  } catch (e) {
+    console.error('Restore auto-backup failed:', e);
+  }
+}
+
+async function restoreFromBackup(backupJson) {
+  if (!isSuperAdmin) {
+    await showModal('Access Denied', 'Only Main Super Admin can restore backups.', false);
+    return;
+  }
+  // Validate structure
+  if (!backupJson || typeof backupJson !== 'object') {
+    await showModal('Error', 'Invalid backup: not a valid JSON object.', false);
+    return;
+  }
+  if (!backupJson.pyqData || typeof backupJson.pyqData !== 'object' || Array.isArray(backupJson.pyqData)) {
+    await showModal('Error', 'Invalid backup: missing or invalid pyqData.', false);
+    return;
+  }
+  var meta = backupJson._backupMeta || {};
+  var dateInfo = meta.date ? ' from ' + escapeHtml(String(meta.date)) : '';
+  var confirmed = await showModal('Confirm Restore', 'Are you sure you want to restore this backup' + dateInfo + '? This will REPLACE all current data.', true);
+  if (!confirmed) return;
+  try {
+    data = backupJson.pyqData;
+    await saveData();
+    await logActivity('RESTORE', 'system', 'Restored backup' + dateInfo + (meta.source ? ' (source: ' + meta.source + ')' : ''));
+    buildAdminSection();
+    await showModal('Restore Complete', 'Data has been restored and synced successfully.', false);
+  } catch (err) {
+    console.error('Restore failed:', err);
+    await showModal('Restore Error', 'Restore failed: ' + (err.message || err), false);
+  }
+}
+
+function handleRestoreFile(input) {
+  if (!input.files || input.files.length === 0) return;
+  var file = input.files[0];
+  var reader = new FileReader();
+  reader.onload = async function(e) {
+    try {
+      var parsed = JSON.parse(e.target.result);
+      await restoreFromBackup(parsed);
+    } catch (err) {
+      await showModal('Error', 'Invalid JSON file: ' + (err.message || err), false);
+    }
+    input.value = '';
+  };
+  reader.readAsText(file);
 }
 
 async function importData() {
@@ -2128,6 +3176,10 @@ async function importData() {
   reader.onload = async function (e) {
     try {
       const parsed = JSON.parse(e.target.result);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        await showModal('Error', 'Invalid JSON structure. Expected an object.', false);
+        return;
+      }
       const merge = document.getElementById('mergeImport') && document.getElementById('mergeImport').checked;
       if (merge) {
         data = deepMerge(data, parsed);
@@ -2172,9 +3224,9 @@ function buildNotesAdminSection(container) {
     branchDiv.className = 'branch';
     branchDiv.innerHTML = `
       <div class="branch-head" onclick="toggleNode(this)">
-        <span class="toggler">${iconToggle}</span> ${branchName}
+        <span class="toggler">${iconToggle}</span> ${escapeHtml(branchName)}
         <div class="action-bar" onclick="event.stopPropagation()">
-          ${allowDelete ? `<button class="btn-icon" onclick="deleteBranch('${escapeStr(branchName)}')" aria-label="Delete Branch" title="Delete Branch">${iconDelete}</button>` : ''}
+          ${allowDelete ? `<button class="btn-icon" onclick="deleteBranch('${escapeJsAttr(branchName)}')" aria-label="Delete Branch" title="Delete Branch">${iconDelete}</button>` : ''}
         </div>
       </div>
       <div class="branch-body">
@@ -2185,10 +3237,10 @@ function buildNotesAdminSection(container) {
           return `
           <div class="semester">
             <div class="sem-head" onclick="toggleNode(this)">
-              <span class="toggler">${iconToggle}</span> ${sem}
+              <span class="toggler">${iconToggle}</span> ${escapeHtml(sem)}
               <div class="action-bar" onclick="event.stopPropagation()">
-                ${allowEdit ? `<button class="btn-icon edit" onclick="editNoteSemester('${escapeStr(branchName)}', '${escapeStr(sem)}')" aria-label="Edit">${iconEdit}</button>` : ''}
-                ${allowDelete ? `<button class="btn-icon" onclick="deleteNoteSemester('${escapeStr(branchName)}', '${escapeStr(sem)}')" aria-label="Delete">${iconDelete}</button>` : ''}
+                ${allowEdit ? `<button class="btn-icon edit" onclick="editNoteSemester('${escapeJsAttr(branchName)}', '${escapeJsAttr(sem)}')" aria-label="Edit">${iconEdit}</button>` : ''}
+                ${allowDelete ? `<button class="btn-icon" onclick="deleteNoteSemester('${escapeJsAttr(branchName)}', '${escapeJsAttr(sem)}')" aria-label="Delete">${iconDelete}</button>` : ''}
               </div>
             </div>
             <div class="sem-body">
@@ -2204,11 +3256,11 @@ function buildNotesAdminSection(container) {
                     <div class="subject-folder-head" onclick="toggleNode(this)">
                       <span class="toggler">${iconToggle}</span>
                       <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" style="color:var(--primary);flex-shrink:0;"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
-                      <span style="font-weight:600;">${subject}</span>
+                      <span style="font-weight:600;">${escapeHtml(subject)}</span>
                       <span class="module-count-badge">${modKeys.length} Module${modKeys.length === 1 ? '' : 's'}</span>
                       <div class="action-bar" onclick="event.stopPropagation()">
-                        ${allowEdit ? `<button class="btn-icon edit" onclick="editNoteSubjectFolder('${escapeStr(branchName)}', '${escapeStr(sem)}', '${escapeStr(subject)}')" aria-label="Rename Subject" title="Rename Subject">${iconEdit}</button>` : ''}
-                        ${allowDelete ? `<button class="btn-icon" onclick="deleteNoteSubjectFolder('${escapeStr(branchName)}', '${escapeStr(sem)}', '${escapeStr(subject)}')" aria-label="Delete Subject Folder" title="Delete Subject Folder">${iconDelete}</button>` : ''}
+                        ${allowEdit ? `<button class="btn-icon edit" onclick="editNoteSubjectFolder('${escapeJsAttr(branchName)}', '${escapeJsAttr(sem)}', '${escapeJsAttr(subject)}')" aria-label="Rename Subject" title="Rename Subject">${iconEdit}</button>` : ''}
+                        ${allowDelete ? `<button class="btn-icon" onclick="deleteNoteSubjectFolder('${escapeJsAttr(branchName)}', '${escapeJsAttr(sem)}', '${escapeJsAttr(subject)}')" aria-label="Delete Subject Folder" title="Delete Subject Folder">${iconDelete}</button>` : ''}
                       </div>
                     </div>
                     <div class="subject-folder-body">
@@ -2220,12 +3272,12 @@ function buildNotesAdminSection(container) {
                           const sizeText = isPdf ? getPdfSizeText(link) : '';
                           return `
                           <div style="display:flex; align-items:center; gap:8px; margin-bottom:8px;">
-                            <a class="subject" href="javascript:void(0)" onclick="handleAdminModuleClick(event, '${escapeStr(branchName)}', '${escapeStr(sem)}', '${escapeStr(subject)}', '${escapeStr(modName)}')" style="margin:0; flex:1;" title="Click to view securely">
-                              ${modName}
-                              ${isPdf ? `<span class="badge-pdf">PDF</span>${sizeText ? `<span class="badge-size">${sizeText}</span>` : ''}` : '<span class="badge-drive">Link</span>'}
+                            <a class="subject" href="javascript:void(0)" onclick="handleAdminModuleClick(event, '${escapeJsAttr(branchName)}', '${escapeJsAttr(sem)}', '${escapeJsAttr(subject)}', '${escapeJsAttr(modName)}')" style="margin:0; flex:1;" title="Click to view securely">
+                              ${escapeHtml(modName)}
+                              ${isPdf ? `<span class="badge-pdf">PDF</span>${sizeText ? `<span class="badge-size">${escapeHtml(sizeText)}</span>` : ''}` : '<span class="badge-drive">Link</span>'}
                             </a>
-                            ${allowEdit ? `<button class="btn-icon edit" onclick="openEditSubjectModal('${escapeStr(branchName)}', null, '${escapeStr(sem)}', '${escapeStr(subject)}', '${escapeStr(modName)}')" aria-label="Edit Module" title="Edit Module">${iconEdit}</button>` : ''}
-                            ${allowDelete ? `<button class="btn-icon" onclick="deleteNoteModule('${escapeStr(branchName)}', '${escapeStr(sem)}', '${escapeStr(subject)}', '${escapeStr(modName)}')" aria-label="Delete Module" title="Delete Module">${iconDelete}</button>` : ''}
+                            ${allowEdit ? `<button class="btn-icon edit" onclick="openEditSubjectModal('${escapeJsAttr(branchName)}', null, '${escapeJsAttr(sem)}', '${escapeJsAttr(subject)}', '${escapeJsAttr(modName)}')" aria-label="Edit Module" title="Edit Module">${iconEdit}</button>` : ''}
+                            ${allowDelete ? `<button class="btn-icon" onclick="deleteNoteModule('${escapeJsAttr(branchName)}', '${escapeJsAttr(sem)}', '${escapeJsAttr(subject)}', '${escapeJsAttr(modName)}')" aria-label="Delete Module" title="Delete Module">${iconDelete}</button>` : ''}
                           </div>
                           `;
                         }).join('')}
@@ -2235,7 +3287,7 @@ function buildNotesAdminSection(container) {
                         <div class="admin-subject-box">
                           <div class="box-title">
                             <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
-                            Add Module to ${subject} (Link or PDF)
+                            Add Module to ${escapeHtml(subject)} (Link or PDF)
                           </div>
                           <div class="grid-inputs">
                             <input type="text" class="input" id="subName-${modUniqueId}" placeholder="Module Name (e.g. Module 1)">
@@ -2247,7 +3299,7 @@ function buildNotesAdminSection(container) {
                               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:16px;height:16px;"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
                               <span id="fileLabel-${modUniqueId}">Or Upload PDF File (Max 100 MB)</span>
                             </label>
-                            <button class="btn primary" id="addBtn-${modUniqueId}" onclick="addNoteModuleWithMedia('${escapeStr(branchName)}', '${escapeStr(sem)}', '${escapeStr(subject)}', '${modUniqueId}')">
+                            <button class="btn primary" id="addBtn-${modUniqueId}" onclick="addNoteModuleWithMedia('${escapeJsAttr(branchName)}', '${escapeJsAttr(sem)}', '${escapeJsAttr(subject)}', '${modUniqueId}')">
                               ${iconAdd} Add Module
                             </button>
                           </div>
@@ -2269,12 +3321,12 @@ function buildNotesAdminSection(container) {
                 const sizeText = isPdf ? getPdfSizeText(link) : '';
                 return `
                 <div style="display:flex; align-items:center; gap:8px; margin-bottom:8px;">
-                  <a class="subject" href="javascript:void(0)" onclick="handleAdminNoteClick(event, '${escapeStr(branchName)}', '${escapeStr(sem)}', '${escapeStr(subject)}')" style="margin:0; flex:1;" title="Click to view securely">
-                    ${subject}
-                    ${isPdf ? `<span class="badge-pdf">PDF</span>${sizeText ? `<span class="badge-size">${sizeText}</span>` : ''}` : '<span class="badge-drive">Link</span>'}
+                  <a class="subject" href="javascript:void(0)" onclick="handleAdminNoteClick(event, '${escapeJsAttr(branchName)}', '${escapeJsAttr(sem)}', '${escapeJsAttr(subject)}')" style="margin:0; flex:1;" title="Click to view securely">
+                    ${escapeHtml(subject)}
+                    ${isPdf ? `<span class="badge-pdf">PDF</span>${sizeText ? `<span class="badge-size">${escapeHtml(sizeText)}</span>` : ''}` : '<span class="badge-drive">Link</span>'}
                   </a>
-                  ${allowEdit ? `<button class="btn-icon edit" onclick="openEditSubjectModal('${escapeStr(branchName)}', null, '${escapeStr(sem)}', '${escapeStr(subject)}')" aria-label="Edit" title="Edit">${iconEdit}</button>` : ''}
-                  ${allowDelete ? `<button class="btn-icon" onclick="deleteNote('${escapeStr(branchName)}', '${escapeStr(sem)}', '${escapeStr(subject)}')" aria-label="Delete" title="Delete">${iconDelete}</button>` : ''}
+                  ${allowEdit ? `<button class="btn-icon edit" onclick="openEditSubjectModal('${escapeJsAttr(branchName)}', null, '${escapeJsAttr(sem)}', '${escapeJsAttr(subject)}')" aria-label="Edit" title="Edit">${iconEdit}</button>` : ''}
+                  ${allowDelete ? `<button class="btn-icon" onclick="deleteNote('${escapeJsAttr(branchName)}', '${escapeJsAttr(sem)}', '${escapeJsAttr(subject)}')" aria-label="Delete" title="Delete">${iconDelete}</button>` : ''}
                 </div>
               `;
               }).join('')}
@@ -2283,7 +3335,7 @@ function buildNotesAdminSection(container) {
               <!-- Option 1: Create Subject Folder (For Multiple Modules) -->
               <div class="admin-add-row" style="margin-bottom: 10px;">
                 <input type="text" class="input" id="noteSubFolderInput-${uniqueId}" placeholder="1st Step: Subject Name for Modules (e.g. Mathematics)">
-                <button class="btn primary" onclick="addNoteSubjectFolder('${escapeStr(branchName)}', '${escapeStr(sem)}', '${uniqueId}')">${iconAdd} Add Subject Folder</button>
+                <button class="btn primary" onclick="addNoteSubjectFolder('${escapeJsAttr(branchName)}', '${escapeJsAttr(sem)}', '${uniqueId}')">${iconAdd} Add Subject Folder</button>
               </div>
 
               <!-- Option 2: Add Single PDF/Link Subject Directly -->
@@ -2302,7 +3354,7 @@ function buildNotesAdminSection(container) {
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width:16px;height:16px;"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
                     <span id="fileLabel-${uniqueId}">Or Upload PDF File (Max 100 MB)</span>
                   </label>
-                  <button class="btn primary" id="addBtn-${uniqueId}" onclick="addNoteWithMedia('${escapeStr(branchName)}', '${escapeStr(sem)}', '${uniqueId}')">
+                  <button class="btn primary" id="addBtn-${uniqueId}" onclick="addNoteWithMedia('${escapeJsAttr(branchName)}', '${escapeJsAttr(sem)}', '${uniqueId}')">
                     ${iconAdd} Add Single Subject
                   </button>
                 </div>
@@ -2320,7 +3372,7 @@ function buildNotesAdminSection(container) {
         ${allowEdit ? `
         <div class="admin-add-row">
           <input type="text" class="input" id="noteSemInput-${safeId(branchName)}" placeholder="Enter semester (e.g. Semester 1)">
-          <button class="btn primary" onclick="addNoteSemester('${escapeStr(branchName)}')">${iconAdd} Add Sem</button>
+          <button class="btn primary" onclick="addNoteSemester('${escapeJsAttr(branchName)}')">${iconAdd} Add Sem</button>
         </div>
         ` : ''}
         </div>
@@ -2380,6 +3432,10 @@ async function addNoteWithMedia(branch, sem, uniqueId) {
     await showModal('Missing Media', 'Please provide either a Drive/Web Link OR choose a PDF file to upload.', false);
     return;
   }
+  if (link && !file && !isSafeUrl(link)) {
+    await showModal('Invalid Link', 'Only valid http:// or https:// links are allowed.', false);
+    return;
+  }
   if (data.notes[branch][sem][subject]) {
     await showModal('Already Exists', `Note "${subject}" already exists in this semester.`, false);
     return;
@@ -2392,15 +3448,8 @@ async function addNoteWithMedia(branch, sem, uniqueId) {
       return;
     }
     addBtn.disabled = true;
-    addBtn.textContent = 'Uploading...';
-    if (progressWrap) progressWrap.style.display = 'block';
     try {
-      finalUrl = await uploadPdfSmart(
-        file,
-        (pct) => { if (progressBar) progressBar.style.width = pct + '%'; },
-        (statusText) => { addBtn.textContent = statusText; }
-      );
-      if (progressBar) progressBar.style.width = '100%';
+      finalUrl = await runUploadWithProgress(file, progressWrap, progressBar, addBtn);
     } catch (readErr) {
       addBtn.disabled = false;
       addBtn.innerHTML = `${iconAdd} Add Note`;
@@ -2563,6 +3612,10 @@ async function addNoteModuleWithMedia(branch, sem, subject, uniqueId) {
     await showModal('Missing Media', 'Please provide either a Drive/Web Link OR choose a PDF file to upload.', false);
     return;
   }
+  if (link && !file && !isSafeUrl(link)) {
+    await showModal('Invalid Link', 'Only valid http:// or https:// links are allowed.', false);
+    return;
+  }
   if (data.notes[branch][sem][subject][modName]) {
     await showModal('Already Exists', `Module "${modName}" already exists in "${subject}".`, false);
     return;
@@ -2575,15 +3628,8 @@ async function addNoteModuleWithMedia(branch, sem, subject, uniqueId) {
       return;
     }
     addBtn.disabled = true;
-    addBtn.textContent = 'Uploading...';
-    if (progressWrap) progressWrap.style.display = 'block';
     try {
-      finalUrl = await uploadPdfSmart(
-        file,
-        (pct) => { if (progressBar) progressBar.style.width = pct + '%'; },
-        (statusText) => { addBtn.textContent = statusText; }
-      );
-      if (progressBar) progressBar.style.width = '100%';
+      finalUrl = await runUploadWithProgress(file, progressWrap, progressBar, addBtn);
     } catch (readErr) {
       addBtn.disabled = false;
       addBtn.innerHTML = `${iconAdd} Add Module`;

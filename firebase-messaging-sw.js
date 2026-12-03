@@ -32,6 +32,15 @@ messaging.onBackgroundMessage(function(payload) {
 
 self.addEventListener('notificationclick', function(event) {
   event.notification.close();
-  const clickAction = event.notification?.data?.click_action || '/';
-  event.waitUntil(clients.openWindow(clickAction));
+  const rawAction = event.notification?.data?.click_action || '/';
+  let safeUrl = '/';
+  try {
+    const parsed = new URL(rawAction, self.location.origin);
+    if (parsed.origin === self.location.origin && (parsed.protocol === 'https:' || parsed.protocol === 'http:')) {
+      safeUrl = parsed.href;
+    }
+  } catch (e) {
+    safeUrl = '/';
+  }
+  event.waitUntil(clients.openWindow(safeUrl));
 });
